@@ -57,10 +57,16 @@ public:
 
 
 private:
+	void _remove_peer(int p_peer_id, bool p_force, bool p_emit);
+	void _purge_connection_packets(HSteamNetConnection p_connection);
 	HashMap<uint32_t, Ref<SteamPacketPeer>> peers;
 	HashMap<HSteamNetConnection, Ref<SteamPacketPeer>> steam_connections;
+	HashMap<HSteamNetConnection, uint64_t> pending_deadlines;
+	void _expire_pending_connections();
+	int _count_pending_connections();
 	List<SteamNetworkingMessage_t *> incoming_packets;
 	SteamNetworkingMessage_t *current_packet = nullptr;
+	int64_t incoming_bytes = 0;
 
 	int target_peer = 0;
 	TransferMode transfer_mode = TRANSFER_MODE_RELIABLE;
@@ -69,7 +75,10 @@ private:
 	int unique_id = 0;
 	ConnectionStatus connection_status = CONNECTION_DISCONNECTED;
 	bool server = false;
+	uint64_t expected_host_steam_id = 0;
 	int connection_retries = 0;
+	HSteamNetConnection host_connection = k_HSteamNetConnection_Invalid;
+	int host_virtual_port = 0;
 
 	bool no_nagle = false;
 	bool no_delay = false;

@@ -28,6 +28,7 @@
 
 
 #include <godot_cpp/core/math.hpp>
+#include <godot_cpp/classes/time.hpp>
 
 #include "godotsteam_multiplayer_peer.h"
 
@@ -55,6 +56,9 @@ void SteamMultiplayerPeer::_set_target_peer(int p_peer_id) {
 
 int SteamMultiplayerPeer::_get_packet_peer() const {
 	ERR_FAIL_COND_V(incoming_packets.is_empty(), 1);
+	if (SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr) {
+		return 0;
+	}
 
 	return SteamAPI_ISteamNetworkingSockets_GetConnectionUserData(
 			SteamAPI_SteamNetworkingSockets_SteamAPI(),
@@ -93,19 +97,46 @@ MultiplayerPeer::TransferMode SteamMultiplayerPeer::_get_transfer_mode() const {
 }
 
 void SteamMultiplayerPeer::_disconnect_peer(int p_peer_id, bool p_force) {
-	// Let godot know our peer disconnected and erase from our maps
-	if (peers.has(p_peer_id)) {
-		steam_connections.erase(peers[p_peer_id]->get_connection_handle());
-		peers[p_peer_id]->disconnect_peer(p_force);
-		emit_signal("peer_disconnected", p_peer_id);
+	// MultiplayerPeer contract: a forced disconnect does not emit peer_disconnected.
+	_remove_peer(p_peer_id, p_force, !p_force);
+}
+
+void SteamMultiplayerPeer::_remove_peer(int p_peer_id, bool p_force, bool p_emit) {
+	if (!peers.has(p_peer_id)) {
+		return;
 	}
 
-	// Clean up our local state
+	Ref<SteamPacketPeer> peer = peers[p_peer_id];
+	HSteamNetConnection connection = peer->get_connection_handle();
+	steam_connections.erase(connection);
 	peers.erase(p_peer_id);
+	_purge_connection_packets(connection);
+	peer->disconnect_peer(p_force);
 
-	// Close if this was the host we lost
+	// Complete teardown before a signal handler can start another session.
 	if (p_peer_id == 1 && connection_status != CONNECTION_DISCONNECTED) {
 		_close();
+	}
+	if (p_emit) {
+		emit_signal("peer_disconnected", p_peer_id);
+	}
+}
+
+void SteamMultiplayerPeer::_purge_connection_packets(HSteamNetConnection p_connection) {
+	// Rotate once through the queue so surviving packets keep their order.
+	int count = incoming_packets.size();
+	for (int i = 0; i < count; i++) {
+		SteamNetworkingMessage_t *message = incoming_packets.front()->get();
+		incoming_packets.pop_front();
+		if (message->m_conn == p_connection) {
+			incoming_bytes -= message->GetSize();
+			// Same rule as _close(): never release into a Steam that has shut down.
+			if (SteamAPI_SteamNetworkingSockets_SteamAPI() != nullptr) {
+				SteamAPI_SteamNetworkingMessage_t_Release(message);
+			}
+		} else {
+			incoming_packets.push_back(message);
+		}
 	}
 }
 
@@ -117,44 +148,136 @@ bool SteamMultiplayerPeer::_is_server_relay_supported() const {
 	return server_relay;
 }
 
+int SteamMultiplayerPeer::_count_pending_connections() {
+	int pending = 0;
+	for (KeyValue<HSteamNetConnection, Ref<SteamPacketPeer>> &E : steam_connections) {
+		uint32_t peer_id = E.value->get_peer_id();
+		if (!peers.has(peer_id) || peers[peer_id]->get_connection_handle() != E.key) {
+			pending++;
+		}
+	}
+	return pending;
+}
+
+void SteamMultiplayerPeer::_expire_pending_connections() {
+	uint64_t now = Time::get_singleton()->get_ticks_msec();
+	LocalVector<HSteamNetConnection> expired;
+	for (KeyValue<HSteamNetConnection, uint64_t> &E : pending_deadlines) {
+		if (now >= E.value) {
+			expired.push_back(E.key);
+		}
+	}
+	for (HSteamNetConnection connection : expired) {
+		pending_deadlines.erase(connection);
+		// The host connection can be erased without _close() (malformed or rejected
+		// handshake), and another lobby member may already have marked the client
+		// connected. A client whose host never completed the handshake must still give up.
+		bool host_admitted = peers.has(1) && peers[1]->get_connection_handle() == connection;
+		if (connection == host_connection && !host_admitted) {
+			_close();
+			return;
+		}
+		if (!steam_connections.has(connection)) {
+			continue;
+		}
+		Ref<SteamPacketPeer> peer = steam_connections[connection];
+		uint32_t peer_id = peer->get_peer_id();
+		if (peers.has(peer_id) && peers[peer_id]->get_connection_handle() == connection) {
+			continue; // Admitted in time.
+		}
+		peer->disconnect_peer(true);
+		steam_connections.erase(connection);
+		if (connection == host_connection) {
+			_close();
+			return;
+		}
+	}
+}
+
 void SteamMultiplayerPeer::_poll() {
-	SteamNetworkingMessage_t *messages[MAX_MESSAGE_COUNT];
-	int number_messages = SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnPollGroup(
-			SteamAPI_SteamNetworkingSockets_SteamAPI(),
-			poll_group, messages, MAX_MESSAGE_COUNT
-			);
-	if (number_messages == 0) {
+	_expire_pending_connections();
+	if (SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr || poll_group == k_HSteamNetPollGroup_Invalid) {
 		return;
 	}
-
-	for (int i = 0; i < number_messages; i++) {
-		SteamNetworkingMessage_t *message = messages[i];
-
-		if (SteamAPI_ISteamNetworkingSockets_GetConnectionUserData(
-				SteamAPI_SteamNetworkingSockets_SteamAPI(), message->m_conn) <= 0) {
-			// Do we have any pending peers waiting for a peer_id
-			if (steam_connections.has(message->m_conn)) {
-				if (steam_connections[message->m_conn]->process_ping(message) == OK) {
-					if (steam_connections[message->m_conn]->get_state() ==
-							SteamPacketPeer::STATE_CONNECTED) {
-						_upgrade_peer(message->m_conn);
-					}
-				}
-			} else {
-				if (unlikely(debug_level > DEBUG_LEVEL_NONE)) {
-					WARN_PRINT("Packet received with no associated peer.");
-				}
+	int remaining = SteamProjectSettings::get_max_queued_packets() - incoming_packets.size();
+	if (remaining <= 0) {
+		return;
+	}
+	int receive_count = remaining < MAX_MESSAGE_COUNT ? remaining : MAX_MESSAGE_COUNT;
+	SteamNetworkingMessage_t *messages[MAX_MESSAGE_COUNT];
+	const int64_t max_bytes = SteamProjectSettings::get_max_queued_bytes();
+	const int64_t max_message = SteamProjectSettings::get_max_message_size();
+	int received_total = 0;
+	while (received_total < receive_count) {
+		int64_t byte_room = max_bytes - incoming_bytes;
+		if (byte_room <= 0) {
+			break;
+		}
+		// Steam closes any connection that sends more than max_message bytes, so a
+		// batch this size keeps the queue under budget + one message.
+		int batch = receive_count - received_total;
+		int64_t by_bytes = byte_room / max_message + 1;
+		if (by_bytes < batch) {
+			batch = (int)by_bytes;
+		}
+		int number_messages = SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnPollGroup(
+				SteamAPI_SteamNetworkingSockets_SteamAPI(), poll_group, messages, batch);
+		if (number_messages <= 0) {
+			break;
+		}
+		received_total += number_messages;
+		bool drained = number_messages < batch;
+		for (int i = 0; i < number_messages; i++) {
+			SteamNetworkingMessage_t *message = messages[i];
+			if (SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr) {
+				// A signal handler shut Steam down; the rest of the batch died with it.
+				return;
 			}
 
-			SteamAPI_SteamNetworkingMessage_t_Release(message);
-		} else {
-			incoming_packets.push_back(message);
+			if (!steam_connections.has(message->m_conn)) {
+				SteamAPI_SteamNetworkingMessage_t_Release(message);
+				continue;
+			}
+
+			Ref<SteamPacketPeer> peer = steam_connections[message->m_conn];
+			uint32_t peer_id = peer->get_peer_id();
+			if (peer_id != 0) {
+				// User data may already contain an ID before admission, or after rejection.
+				if (peers.has(peer_id) && peers[peer_id]->get_connection_handle() == message->m_conn) {
+					incoming_packets.push_back(message);
+					incoming_bytes += message->GetSize();
+				} else {
+					SteamAPI_SteamNetworkingMessage_t_Release(message);
+				}
+			} else {
+				HSteamNetConnection connection = message->m_conn;
+				Error handshake = peer->process_ping(message);
+				SteamAPI_SteamNetworkingMessage_t_Release(message);
+				if (handshake == OK) {
+					_upgrade_peer(connection);
+				} else {
+					// A first message that is not a peer-ID handshake ends the connection.
+					peer->disconnect_peer(true);
+					steam_connections.erase(connection);
+				}
+			}
+		}
+		if (drained || poll_group == k_HSteamNetPollGroup_Invalid) {
+			break;
 		}
 	}
 }
 
 void SteamMultiplayerPeer::network_connection_status_changed(
 		SteamNetConnectionStatusChangedCallback_t *p_status_change) {
+	bool owned = steam_connections.has(p_status_change->m_hConn);
+	bool incoming = !owned && listen_socket != k_HSteamListenSocket_Invalid &&
+			p_status_change->m_info.m_hListenSocket == listen_socket &&
+			p_status_change->m_info.m_eState == k_ESteamNetworkingConnectionState_Connecting;
+	if (!owned && !incoming) {
+		return;
+	}
+
 	if (unlikely(debug_level > DEBUG_LEVEL_NONE)) {
 		WARN_PRINT(vformat(
 				"Connection from %ud changed from %ud to %ud",
@@ -176,41 +299,48 @@ void SteamMultiplayerPeer::network_connection_status_changed(
 						p_status_change->m_info.m_szEndDebug)
 						);
 			}
-			// Determine if we were previously connected
-			if (p_status_change->m_eOldState ==
-					k_ESteamNetworkingConnectionState_Connected) {
-				uint32_t connection_peer_id = p_status_change->m_info.m_nUserData;
-				_disconnect_peer(connection_peer_id, true);
-				// Erase directly from the status_change in case it was a lingering connection.
-				steam_connections.erase(p_status_change->m_hConn);
+			Ref<SteamPacketPeer> peer = steam_connections[p_status_change->m_hConn];
+			uint32_t connection_peer_id = peer->get_peer_id();
+			if (peers.has(connection_peer_id) &&
+					peers[connection_peer_id]->get_connection_handle() == p_status_change->m_hConn) {
+				_remove_peer(connection_peer_id, true, true);
+				return;
 			}
 
-			// Clean up the connection, but the reason does not matter since it was
-			// closed on the other end
-			SteamAPI_ISteamNetworkingSockets_CloseConnection(
-					SteamAPI_SteamNetworkingSockets_SteamAPI(),
-					p_status_change->m_hConn, 0, nullptr, false
-					);
+			steam_connections.erase(p_status_change->m_hConn);
+			peer->disconnect_peer(true);
 
-			// If we were the client, attempt to reconnect
-			if (p_status_change->m_eOldState == k_ESteamNetworkingConnectionState_Connecting && p_status_change->m_info.m_eEndReason == k_ESteamNetConnectionEnd_Remote_BadCert && connection_retries < 5) {
-				if (unlikely(debug_level > DEBUG_LEVEL_NONE)) {
-					WARN_PRINT("Attempting to reconnect after bad cert.");
+			// Only failure of the designated host ends an initial client connection.
+			if (p_status_change->m_hConn == host_connection) {
+				host_connection = k_HSteamNetConnection_Invalid;
+				if (p_status_change->m_eOldState == k_ESteamNetworkingConnectionState_Connecting &&
+						p_status_change->m_info.m_eEndReason == k_ESteamNetConnectionEnd_Remote_BadCert && connection_retries < 5) {
+					connection_retries++;
+					if (add_peer(expected_host_steam_id, host_virtual_port) == OK) {
+						break;
+					}
 				}
-				add_peer(SteamAPI_SteamNetworkingIdentity_GetSteamID64(
-						&p_status_change->m_info.m_identityRemote)
-						);
-				connection_retries++;
+				_close();
 			}
 			break;
 		}
 		// A new incoming connection we should handle
 		case k_ESteamNetworkingConnectionState_Connecting: {
-			if (listen_socket != k_HSteamListenSocket_Invalid && p_status_change->m_info.m_hListenSocket == listen_socket) {
+			if (incoming) {
 				if (is_refusing_new_connections()) {
 					if (unlikely(debug_level > DEBUG_LEVEL_NONE)) {
 						WARN_PRINT("Connection refused because Godot peer is refusing connections.");
 					}
+					SteamAPI_ISteamNetworkingSockets_CloseConnection(
+							SteamAPI_SteamNetworkingSockets_SteamAPI(), p_status_change->m_hConn, 0,
+							"Connection refused by application.", false);
+					return;
+				}
+
+				if (_count_pending_connections() >= SteamProjectSettings::get_max_pending_connections()) {
+					SteamAPI_ISteamNetworkingSockets_CloseConnection(
+							SteamAPI_SteamNetworkingSockets_SteamAPI(), p_status_change->m_hConn, 0,
+							"Too many pending connections.", false);
 					return;
 				}
 
@@ -224,11 +354,12 @@ void SteamMultiplayerPeer::network_connection_status_changed(
 				}
 
 				uint32_t connection_peer_id = p_status_change->m_info.m_nUserData;
-				ERR_FAIL_COND_MSG(
-						peers.has(connection_peer_id),
-						vformat("Attempting to connect peer %d but it already exists.",
-								connection_peer_id)
-						);
+				if (peers.has(connection_peer_id)) {
+					SteamAPI_ISteamNetworkingSockets_CloseConnection(
+							SteamAPI_SteamNetworkingSockets_SteamAPI(), p_status_change->m_hConn, 0,
+							"Peer ID already connected.", false);
+					return;
+				}
 
 				if (SteamAPI_ISteamNetworkingSockets_AcceptConnection(
 						SteamAPI_SteamNetworkingSockets_SteamAPI(),
@@ -254,21 +385,27 @@ void SteamMultiplayerPeer::network_connection_status_changed(
 						SteamAPI_SteamNetworkingSockets_SteamAPI(), p_status_change->m_hConn, 0,
 						nullptr, false
 						);
+				steam_connections.erase(p_status_change->m_hConn);
+				if (p_status_change->m_hConn == host_connection) {
+					_close();
+				}
 				WARN_PRINT("A connection was abandoned because it could not be added to a poll group.");
 				return;
 			}
 
-			// Create our packet peer
-			_add_pending_peer(SteamAPI_SteamNetworkingIdentity_GetSteamID64(
-					&p_status_change->m_info.m_identityRemote),
-					p_status_change->m_hConn,
-					SteamPacketPeer::PeerState::STATE_CONNECTING
-					);
+			if (!owned) {
+				_add_pending_peer(SteamAPI_SteamNetworkingIdentity_GetSteamID64(
+						&p_status_change->m_info.m_identityRemote),
+						p_status_change->m_hConn,
+						SteamPacketPeer::PeerState::STATE_CONNECTING);
+			}
 			break;
 		}
 		case k_ESteamNetworkingConnectionState_Connected: {
 			// Someone has finished connecting to us
-			connection_retries = 0;
+			if (p_status_change->m_hConn == host_connection) {
+				connection_retries = 0;
+			}
 			if (unlikely(debug_level > DEBUG_LEVEL_NONE)) {
 				WARN_PRINT(vformat( "Attempting to send peer ID to %ud",
 						(uint64_t)SteamAPI_SteamNetworkingIdentity_GetSteamID64(
@@ -371,43 +508,54 @@ void SteamMultiplayerPeer::lobby_chat_update(LobbyChatUpdate_t *p_chat_update) {
 void SteamMultiplayerPeer::_close() {
 	connection_status = CONNECTION_DISCONNECTED;
 	server = false;
+	expected_host_steam_id = 0;
+	host_connection = k_HSteamNetConnection_Invalid;
+	host_virtual_port = 0;
+	connection_retries = 0;
 
-	// This worked find in 4.17 with 4.4 godot-cpp branch but now will no longer compile
-//	if (Engine::get_singleton()->get_singleton_object("Steam") == nullptr) {
-//		return;
-//	}
+	// Steam may already be shut down (steamShutdown, or Steam freed first on exit).
+	// Its handles and messages died with it, so only drop our references.
+	const bool steam_alive = SteamAPI_SteamNetworkingSockets_SteamAPI() != nullptr;
 
 	for (KeyValue<HSteamNetConnection, Ref<SteamPacketPeer>> &E :
 			steam_connections) {
-		E.value->disconnect_peer(true);
+		if (steam_alive) {
+			E.value->disconnect_peer(true);
+		}
 	}
 	steam_connections.clear();
 	peers.clear();
+	pending_deadlines.clear();
+	incoming_bytes = 0;
 
-	// Clear any remaining packets
 	if (current_packet != nullptr) {
-		SteamAPI_SteamNetworkingMessage_t_Release(current_packet);
+		if (steam_alive) {
+			SteamAPI_SteamNetworkingMessage_t_Release(current_packet);
+		}
 		current_packet = nullptr;
 	}
 
 	while (!incoming_packets.is_empty()) {
 		SteamNetworkingMessage_t *packet = incoming_packets.front()->get();
 		incoming_packets.pop_front();
-		SteamAPI_SteamNetworkingMessage_t_Release(packet);
+		if (steam_alive) {
+			SteamAPI_SteamNetworkingMessage_t_Release(packet);
+		}
 	}
 
-	incoming_packets.clear();
-
-	// Close any open sockets
 	if (listen_socket != k_HSteamListenSocket_Invalid) {
-		SteamAPI_ISteamNetworkingSockets_CloseListenSocket(
-				SteamAPI_SteamNetworkingSockets_SteamAPI(), listen_socket);
+		if (steam_alive) {
+			SteamAPI_ISteamNetworkingSockets_CloseListenSocket(
+					SteamAPI_SteamNetworkingSockets_SteamAPI(), listen_socket);
+		}
 		listen_socket = k_HSteamListenSocket_Invalid;
 	}
 
 	if (poll_group != k_HSteamNetPollGroup_Invalid) {
-		SteamAPI_ISteamNetworkingSockets_DestroyPollGroup(
-				SteamAPI_SteamNetworkingSockets_SteamAPI(), poll_group);
+		if (steam_alive) {
+			SteamAPI_ISteamNetworkingSockets_DestroyPollGroup(
+					SteamAPI_SteamNetworkingSockets_SteamAPI(), poll_group);
+		}
 		poll_group = k_HSteamNetPollGroup_Invalid;
 	}
 }
@@ -422,6 +570,10 @@ SteamMultiplayerPeer::_get_connection_status() const {
 }
 
 int SteamMultiplayerPeer::_get_available_packet_count() const {
+	// Messages queued before Steam shut down died with it; never hand them out.
+	if (SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr) {
+		return 0;
+	}
 	return incoming_packets.size();
 }
 
@@ -430,6 +582,11 @@ Error SteamMultiplayerPeer::_get_packet(const uint8_t **r_buffer, int *r_buffer_
 			"No incoming packets available."
 			);
 
+	if (SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr) {
+		current_packet = nullptr;
+		return ERR_UNAVAILABLE;
+	}
+
 	if (current_packet != nullptr) {
 		SteamAPI_SteamNetworkingMessage_t_Release(current_packet);
 		current_packet = nullptr;
@@ -437,6 +594,7 @@ Error SteamMultiplayerPeer::_get_packet(const uint8_t **r_buffer, int *r_buffer_
 
 	current_packet = incoming_packets.front()->get();
 	incoming_packets.pop_front();
+	incoming_bytes -= current_packet->GetSize();
 
 	*r_buffer = (uint8_t *)current_packet->GetData();
 	*r_buffer_size = (int)current_packet->GetSize();
@@ -453,10 +611,14 @@ Error SteamMultiplayerPeer::_put_packet(const uint8_t *p_buffer, int p_buffer_si
 			vformat("Invalid target peer: %d", target_peer)
 			);
 
+	Error result = OK;
 	if (target_peer == 0) {
 		// Send to all peers
 		for (KeyValue<uint32_t, Ref<SteamPacketPeer>> &E : peers) {
-			E.value->send(_get_transfer_channel(), p_buffer, p_buffer_size, _get_steam_packet_flags());
+			Error sent = E.value->send(_get_transfer_channel(), p_buffer, p_buffer_size, _get_steam_packet_flags());
+			if (result == OK && sent != OK) {
+				result = sent;
+			}
 		}
 	} else if (peers.has(target_peer)) {
 		// Send to specific peer
@@ -464,29 +626,32 @@ Error SteamMultiplayerPeer::_put_packet(const uint8_t *p_buffer, int p_buffer_si
 		return peer->send(_get_transfer_channel(), p_buffer, p_buffer_size, _get_steam_packet_flags());
 	} else if (target_peer < 0) {
 		// We're in weird exclusion territory
-		int exclude = Math::abs(target_peer);
+		uint32_t exclude = Math::abs(target_peer);
 		for (KeyValue<uint32_t, Ref<SteamPacketPeer>> &E : peers) {
 			// GCC complains of different signedness: const unsigned int and int at 428
 			if (E.key == exclude) {
 				continue;
 			}
-			E.value->send(_get_transfer_channel(), p_buffer, p_buffer_size, _get_steam_packet_flags());
+			Error sent = E.value->send(_get_transfer_channel(), p_buffer, p_buffer_size, _get_steam_packet_flags());
+			if (result == OK && sent != OK) {
+				result = sent;
+			}
 		}
 	}
 
-	return OK;
+	return result;
 }
 
 int SteamMultiplayerPeer::_get_max_packet_size() const {
-	// Steam networking sockets max message size
-	return k_cbMaxSteamNetworkingSocketsMessageSizeSend; // 512 KB
+	return SteamProjectSettings::get_max_message_size();
 }
 
 Error SteamMultiplayerPeer::_create_listen_socket(int p_virtual_port) {
 	SteamNetworkingConfigValue_t opt[2];
 	opt[0].SetInt32(k_ESteamNetworkingConfig_SymmetricConnect, 1);
+	opt[1].SetInt32(k_ESteamNetworkingConfig_RecvMaxMessageSize, SteamProjectSettings::get_max_message_size());
 	listen_socket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2P(
-			SteamAPI_SteamNetworkingSockets_SteamAPI(), p_virtual_port, 1, opt
+			SteamAPI_SteamNetworkingSockets_SteamAPI(), p_virtual_port, 2, opt
 			);
 
 	ERR_FAIL_COND_V(listen_socket == k_HSteamListenSocket_Invalid, ERR_CANT_CREATE);
@@ -507,13 +672,17 @@ Error SteamMultiplayerPeer::create_host(int p_virtual_port) {
 	ERR_FAIL_COND_V(connection_status != CONNECTION_DISCONNECTED, ERR_ALREADY_IN_USE);
 
 	server = true;
+	expected_host_steam_id = 0;
 	unique_id = 1; // Server is always peer ID 1
 
-	Error socket_created = _create_listen_socket(p_virtual_port);
-	ERR_FAIL_COND_V(socket_created != OK, socket_created);
-
-	Error poll_group_created = _create_poll_group();
-	ERR_FAIL_COND_V(poll_group_created != OK, poll_group_created);
+	Error created = _create_listen_socket(p_virtual_port);
+	if (created == OK) {
+		created = _create_poll_group();
+	}
+	if (created != OK) {
+		_close();
+	}
+	ERR_FAIL_COND_V(created != OK, created);
 
 	set_refuse_new_connections(false);
 	connection_status = CONNECTION_CONNECTED;
@@ -524,18 +693,26 @@ Error SteamMultiplayerPeer::create_client(uint64_t p_host_steam_id, int p_virtua
 	ERR_FAIL_COND_V(connection_status != CONNECTION_DISCONNECTED, ERR_ALREADY_IN_USE);
 
 	server = false;
+	expected_host_steam_id = p_host_steam_id;
+	host_virtual_port = p_virtual_port;
 	connection_retries = 0;
 	unique_id = generate_unique_id();
 
 	// We create a listen socket in all cases as we need to handle true P2P
-	Error socket_created = _create_listen_socket(p_virtual_port);
-	ERR_FAIL_COND_V(socket_created != OK, socket_created);
-
-	Error poll_group_created = _create_poll_group();
-	ERR_FAIL_COND_V(poll_group_created != OK, poll_group_created);
+	Error created = _create_listen_socket(p_virtual_port);
+	if (created == OK) {
+		created = _create_poll_group();
+	}
+	if (created != OK) {
+		_close();
+	}
+	ERR_FAIL_COND_V(created != OK, created);
 
 	Error peer_created = add_peer(p_host_steam_id, p_virtual_port);
-	ERR_FAIL_COND_V(peer_created != OK, peer_created);
+	if (peer_created != OK) {
+		_close();
+		return peer_created;
+	}
 
 	set_refuse_new_connections(false);
 	connection_status = CONNECTION_CONNECTING;
@@ -552,12 +729,21 @@ Error SteamMultiplayerPeer::add_peer(uint64_t p_steam_id, int p_virtual_port) {
 			k_ESteamNetworkingConfig_SymmetricConnect, 1
 			);
 
+	SteamAPI_SteamNetworkingConfigValue_t_SetInt32(&opt[1],
+			k_ESteamNetworkingConfig_RecvMaxMessageSize, SteamProjectSettings::get_max_message_size());
+
 	HSteamNetConnection connection = SteamAPI_ISteamNetworkingSockets_ConnectP2P(
 			SteamAPI_SteamNetworkingSockets_SteamAPI(),
-			remote_identity, p_virtual_port, 1, opt
+			remote_identity, p_virtual_port, 2, opt
 			);
 
 	ERR_FAIL_COND_V(connection == k_HSteamNetConnection_Invalid, ERR_CANT_CREATE);
+
+	_add_pending_peer(p_steam_id, connection, SteamPacketPeer::STATE_CONNECTING);
+	ERR_FAIL_COND_V(!steam_connections.has(connection), ERR_CANT_CREATE);
+	if (!server && p_steam_id == expected_host_steam_id && host_connection == k_HSteamNetConnection_Invalid) {
+		host_connection = connection;
+	}
 
 	return OK;
 }
@@ -568,23 +754,44 @@ void SteamMultiplayerPeer::_add_pending_peer(
 	Ref<SteamPacketPeer> peer = memnew(SteamPacketPeer);
 	peer->set_steam_id(p_steam_id);
 	peer->set_connection_handle(p_connection_handle);
+	if (peer->get_connection_handle() == k_HSteamNetConnection_Invalid) {
+		return;
+	}
 	peer->set_state(p_peer_state);
 
 	steam_connections[p_connection_handle] = peer;
+	pending_deadlines[p_connection_handle] = Time::get_singleton()->get_ticks_msec() +
+			SteamProjectSettings::get_handshake_timeout_ms();
 }
 
 void SteamMultiplayerPeer::_upgrade_peer(
 		HSteamNetConnection p_connection_handle) {
-	if (steam_connections.has(p_connection_handle)) {
-		peers[steam_connections[p_connection_handle]->get_peer_id()] =
-				steam_connections[p_connection_handle];
-		// Since we have at least one peer connected, let's upgrade our connection
-		// status
-		if (connection_status == CONNECTION_CONNECTING) {
-			connection_status = CONNECTION_CONNECTED;
-		}
-		emit_signal("peer_connected", steam_connections[p_connection_handle]->get_peer_id());
+	if (!steam_connections.has(p_connection_handle)) {
+		return;
 	}
+
+	Ref<SteamPacketPeer> peer = steam_connections[p_connection_handle];
+	uint32_t peer_id = peer->get_peer_id();
+	if (peers.has(peer_id) && peers[peer_id]->get_connection_handle() == p_connection_handle) {
+		return;
+	}
+	if (peer_id == 0 || peer_id > INT32_MAX || peer_id == (uint32_t)unique_id || peers.has(peer_id) ||
+			(peer_id == 1 && (server || expected_host_steam_id == 0 || peer->get_steam_id() != expected_host_steam_id))) {
+		// Clear untrusted user data before closing; callbacks may still reference it.
+		peer->set_peer_id(0);
+		peer->disconnect_peer(true);
+		steam_connections.erase(p_connection_handle);
+		return;
+	}
+	if (peer->get_state() != SteamPacketPeer::STATE_CONNECTED) {
+		return;
+	}
+
+	peers[peer_id] = peer;
+	if (connection_status == CONNECTION_CONNECTING) {
+		connection_status = CONNECTION_CONNECTED;
+	}
+	emit_signal("peer_connected", peer_id);
 }
 
 Ref<SteamPacketPeer> SteamMultiplayerPeer::get_peer(int p_peer_id) {

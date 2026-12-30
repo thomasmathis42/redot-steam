@@ -181,6 +181,7 @@ Steam::Steam() :
 	callbackIPCFailure(this, &Steam::ipc_failure),
 	callbackLicensesUpdated(this, &Steam::licenses_updated),
 	callbackMicrotransactionAuthResponse(this, &Steam::microtransaction_auth_response),
+	callbackSteamServerConnectFailed(this, &Steam::steam_server_connect_failed),
 	callbackSteamServerConnected(this, &Steam::steam_server_connected),
 	callbackSteamServerDisconnected(this, &Steam::steam_server_disconnected),
 	callbackValidateAuthTicketResponse(this, &Steam::validate_auth_ticket_response),
@@ -217,9 +218,10 @@ Steam::Steam() :
 
 // Helper function to turn an array of options into an array of SteamNetworkingConfigValue_t structs. These arrays
 // contain dictionaries of { NetworkingConfigValue enum : value for config }
-const SteamNetworkingConfigValue_t *Steam::convert_config_options(Dictionary config_options) {
+void Steam::convert_config_options(Dictionary config_options, std::vector<SteamNetworkingConfigValue_t> &option_array, std::vector<CharString> &option_strings) {
 	uint32_t options_size = config_options.size();
-	SteamNetworkingConfigValue_t *option_array = new SteamNetworkingConfigValue_t[options_size];
+	option_array.resize(options_size);
+	option_strings.resize(options_size);
 
 	if (options_size > 0) {
 		for (uint32_t i = 0; i < options_size; i++) {
@@ -242,7 +244,8 @@ const SteamNetworkingConfigValue_t *Steam::convert_config_options(Dictionary con
 				SteamAPI_SteamNetworkingConfigValue_t_SetFloat(&this_option, this_value, config_options[sent_option]);
 			}
 			else if (value_type == Variant::STRING) {
-				SteamAPI_SteamNetworkingConfigValue_t_SetString(&this_option, this_value, String(config_options[sent_option]).utf8().get_data());
+				option_strings[i] = String(config_options[sent_option]).utf8();
+				SteamAPI_SteamNetworkingConfigValue_t_SetString(&this_option, this_value, option_strings[i].get_data());
 			}
 			else {
 				Object *this_pointer;
@@ -252,7 +255,6 @@ const SteamNetworkingConfigValue_t *Steam::convert_config_options(Dictionary con
 			option_array[i] = this_option;
 		}
 	}
-	return option_array;
 }
 
 // Creating a Steam ID for internal use
@@ -448,7 +450,7 @@ void Steam::run_callbacks() {
 		if (were_callbacks_embedded) {
 			RenderingServer *rendering_server = RenderingServer::get_singleton();
 			ERR_FAIL_COND_MSG(rendering_server == nullptr, "RenderingServer is not present, cannot disconnect Steam callbacks internally.");
-			rendering_server->disconnect("frame_post_draw", callable_mp(this, &Steam::run_internal_callbacks));
+			rendering_server->disconnect("frame_post_draw", internal_callbacks);
 
 			were_callbacks_embedded = false;
 		}
@@ -468,7 +470,8 @@ void Steam::set_internal_callbacks(bool embed_callbacks) {
 		if (embed_callbacks || SteamProjectSettings::get_embed_callbacks()) {
 			RenderingServer *rendering_server = RenderingServer::get_singleton();
 			ERR_FAIL_COND_MSG(rendering_server == nullptr, "RenderingServer is not present, cannot connect Steam callbacks internally.");
-			rendering_server->connect("frame_post_draw", callable_mp(this, &Steam::run_internal_callbacks));
+			internal_callbacks = callable_mp(this, &Steam::run_internal_callbacks);
+			rendering_server->connect("frame_post_draw", internal_callbacks);
 
 			were_callbacks_embedded = true;
 		}
@@ -540,11 +543,12 @@ void Steam::steamShutdown() {
 	if (were_callbacks_embedded) {
 		RenderingServer *rendering_server = RenderingServer::get_singleton();
 		ERR_FAIL_COND_MSG(rendering_server == nullptr, "RenderingServer is not present, cannot disconnect Steam callbacks internally.");
-		rendering_server->disconnect("frame_post_draw", callable_mp(this, &Steam::run_internal_callbacks));
+		rendering_server->disconnect("frame_post_draw", internal_callbacks);
 
 		were_callbacks_embedded = false;
 	}
 	SteamAPI_Shutdown();
+	is_init_success = false;
 }
 
 
@@ -902,7 +906,7 @@ bool Steam::closeClanChatWindowInSteam(uint64_t chat_id) {
 // download the info to have the latest.
 void Steam::downloadClanActivityCounts(PackedInt64Array clan_id_array) {
 	ERR_FAIL_COND_MSG(SteamAPI_SteamFriends() == nullptr, "Friends class not found, Steam may not be initialized: downloadClanActivityCounts");
-	int clan_count = sizeof(clan_id_array);
+	int clan_count = clan_id_array.size();
 	CSteamID *clan_list = new CSteamID[clan_count];
 	for (int i = 0; i < clan_count; i++) {
 		clan_list[i] = (uint64)clan_id_array[i];
@@ -921,7 +925,7 @@ void Steam::enumerateFollowingList(uint32_t start_index) {
 // Gets the Steam ID at the given index in a Steam group chat.
 uint64_t Steam::getChatMemberByIndex(uint64_t clan_id, int user) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamFriends() == nullptr, 0, "Friends class not found, Steam may not be initialized: getChatMemberByIndex");
-	return SteamAPI_ISteamFriends_GetChatMemberByIndex(SteamAPI_SteamFriends(), current_clan_id, user);
+	return SteamAPI_ISteamFriends_GetChatMemberByIndex(SteamAPI_SteamFriends(), clan_id, user);
 }
 
 // Gets the most recent information we have about what the users in a Steam Group are doing.
@@ -1062,20 +1066,11 @@ Dictionary Steam::getFriendGamePlayed(uint64_t steam_id) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamFriends() == nullptr, friend_game, "Friends class not found, Steam may not be initialized: getFriendGamePlayed");
 	FriendGameInfo_t game_info;
 	if (SteamAPI_ISteamFriends_GetFriendGamePlayed(SteamAPI_SteamFriends(), steam_id, &game_info)) {
-		if (game_info.m_steamIDLobby.IsValid()) {
-			friend_game["id"] = game_info.m_gameID.AppID();
-			friend_game["ip"] = getStringFromIP(game_info.m_unGameIP);
-			friend_game["game_port"] = game_info.m_usGamePort;
-			friend_game["query_port"] = game_info.m_usQueryPort;
-			friend_game["lobby"] = uint64_t(game_info.m_steamIDLobby.ConvertToUint64());
-		}
-		else {
-			friend_game["id"] = game_info.m_gameID.AppID();
-			friend_game["ip"] = "0.0.0.0";
-			friend_game["game_port"] = 0;
-			friend_game["query_port"] = 0;
-			friend_game["lobby"] = 0; // No valid lobby
-		}
+		friend_game["id"] = game_info.m_gameID.AppID();
+		friend_game["ip"] = getStringFromIP(game_info.m_unGameIP);
+		friend_game["game_port"] = game_info.m_usGamePort;
+		friend_game["query_port"] = game_info.m_usQueryPort;
+		friend_game["lobby"] = game_info.m_steamIDLobby.IsValid() ? uint64_t(game_info.m_steamIDLobby.ConvertToUint64()) : uint64_t(0);
 	}
 	return friend_game;
 }
@@ -1153,10 +1148,12 @@ int Steam::getFriendsGroupMembersCount(int16_t friend_group) {
 Array Steam::getFriendsGroupMembersList(int16_t friend_group, int member_count) {
 	Array member_list;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamFriends() == nullptr, member_list, "Friends class not found, Steam may not be initialized: getFriendsGroupMembersList");
-	CSteamID friend_ids;
-	SteamAPI_ISteamFriends_GetFriendsGroupMembersList(SteamAPI_SteamFriends(), (FriendsGroupID_t)friend_group, &friend_ids, member_count);
-	uint64_t friends = friend_ids.ConvertToUint64();
-	member_list.append(friends);
+	ERR_FAIL_COND_V_MSG(member_count < 0, member_list, "Member count must not be negative: getFriendsGroupMembersList");
+	std::vector<CSteamID> friend_ids(member_count);
+	SteamAPI_ISteamFriends_GetFriendsGroupMembersList(SteamAPI_SteamFriends(), (FriendsGroupID_t)friend_group, friend_ids.data(), member_count);
+	for (const CSteamID &friend_id : friend_ids) {
+		member_list.append(uint64_t(friend_id.ConvertToUint64()));
+	}
 	return member_list;
 }
 
@@ -1546,6 +1543,21 @@ void Steam::executeJavascript(const String &javascript, uint32_t browser_handle)
 		browser_handle = current_browser_handle;
 	}
 	SteamAPI_ISteamHTMLSurface_ExecuteJavascript(SteamAPI_SteamHTMLSurface(), browser_handle, javascript.utf8().get_data());
+}
+
+// Respond after the application has selected files, or pass an empty array to cancel.
+void Steam::fileLoadDialogResponse(const PackedStringArray &selected_files, uint32_t browser_handle) {
+	ERR_FAIL_COND_MSG(SteamAPI_SteamHTMLSurface() == nullptr, "HTML Surface class not found, Steam may not be initialized: fileLoadDialogResponse");
+	if (browser_handle == 0) {
+		browser_handle = current_browser_handle;
+	}
+	std::vector<CharString> file_strings(selected_files.size());
+	std::vector<const char *> file_pointers(selected_files.size() + 1, nullptr);
+	for (int64_t i = 0; i < selected_files.size(); i++) {
+		file_strings[i] = selected_files[i].utf8();
+		file_pointers[i] = file_strings[i].get_data();
+	}
+	SteamAPI_ISteamHTMLSurface_FileLoadDialogResponse(SteamAPI_SteamHTMLSurface(), browser_handle, selected_files.is_empty() ? nullptr : file_pointers.data());
 }
 
 // Find a string in the current page of an HTML surface. This is the equivalent of "ctrl+f" in your browser of choice.
@@ -2001,7 +2013,7 @@ bool Steam::setHTTPRequestNetworkActivityTimeout(uint32_t request_handle, uint32
 bool Steam::setHTTPRequestRawPostBody(uint32_t request_handle, const String &content_type, const String &body) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamHTTP() == nullptr, false, "HTTP class not found, Steam may not be initialized: setHTTPRequestRawPostBody");
 	auto body_utf8 = body.utf8();
-	return SteamAPI_ISteamHTTP_SetHTTPRequestRawPostBody(SteamAPI_SteamHTTP(), request_handle, content_type.utf8().get_data(), reinterpret_cast<uint8_t *>(body_utf8.ptrw()), body_utf8.size());
+	return SteamAPI_ISteamHTTP_SetHTTPRequestRawPostBody(SteamAPI_SteamHTTP(), request_handle, content_type.utf8().get_data(), reinterpret_cast<uint8_t *>(body_utf8.ptrw()), body_utf8.length());
 }
 
 // Sets that the HTTPS request should require verified SSL certificate via machines certificate trust store. This currently only
@@ -2383,8 +2395,12 @@ void Steam::triggerRepeatedHapticPulse(uint64_t input_handle, SteamControllerPad
 // Send a haptic pulse, works on Steam Deck and Steam Controller devices.
 void Steam::triggerSimpleHapticEvent(uint64_t input_handle, ControllerHapticLocation haptic_location, uint8_t intensity, const String &gain_db, uint8_t other_intensity, const String &other_gain_db) {
 	ERR_FAIL_COND_MSG(SteamAPI_SteamInput() == nullptr, "Input not found, Steam may not be initialized: triggerSimpleHapticEvent");
-	char gain = gain_db[0];
-	char other_gain = other_gain_db[0];
+	ERR_FAIL_COND_MSG(!gain_db.is_valid_int() || !other_gain_db.is_valid_int(), "Haptic gains must be signed integers: triggerSimpleHapticEvent");
+	int64_t gain_value = gain_db.to_int();
+	int64_t other_gain_value = other_gain_db.to_int();
+	ERR_FAIL_COND_MSG(gain_value < -128 || gain_value > 127 || other_gain_value < -128 || other_gain_value > 127, "Haptic gains must fit a signed byte: triggerSimpleHapticEvent");
+	char gain = static_cast<char>(gain_value);
+	char other_gain = static_cast<char>(other_gain_value);
 	SteamAPI_ISteamInput_TriggerSimpleHapticEvent(SteamAPI_SteamInput(), (InputHandle_t)input_handle, (EControllerHapticLocation)haptic_location, intensity, gain, other_intensity, other_gain);
 }
 
@@ -2485,14 +2501,15 @@ void Steam::destroyResult(int this_inventory_handle) {
 int32 Steam::exchangeItems(const PackedInt64Array output_items, const PackedInt32Array output_quantity, const PackedInt64Array input_items, const PackedInt32Array input_quantity) {
 	int32 new_inventory_handle = 0;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamInventory() == nullptr, new_inventory_handle, "Inventory class not found, Steam may not be initialized: exchangeItems");
+	ERR_FAIL_COND_V_MSG(output_items.size() != output_quantity.size() || input_items.size() != input_quantity.size(), new_inventory_handle, "Item and quantity counts must match: exchangeItems");
 	uint32_t total_output = output_items.size();
 	SteamItemDef_t *generated_items = new SteamItemDef_t[total_output];
 	for (uint32_t i = 0; i < total_output; i++) {
 		generated_items[i] = output_items[i];
 	}
 
-	uint32_t *quantity_out = (uint32_t*) output_quantity.ptr();
-	uint32_t *quantity_in = (uint32_t*) input_quantity.ptr();
+	const uint32_t *quantity_out = (const uint32_t*) output_quantity.ptr();
+	const uint32_t *quantity_in = (const uint32_t*) input_quantity.ptr();
 
 	uint32_t array_size = input_items.size();
 	SteamItemInstanceID_t *input_item_ids = new SteamItemInstanceID_t[array_size];
@@ -2513,6 +2530,8 @@ int32 Steam::exchangeItems(const PackedInt64Array output_items, const PackedInt3
 int32 Steam::generateItems(const PackedInt64Array items, const PackedInt32Array quantity) {
 	int32 new_inventory_handle = 0;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamInventory() == nullptr, new_inventory_handle, "Inventory class not found, Steam may not be initialized: generateItems");
+	// An empty quantity array asks Steam for one of each item.
+	ERR_FAIL_COND_V_MSG(!quantity.is_empty() && items.size() != quantity.size(), new_inventory_handle, "Item and quantity counts must match: generateItems");
 	uint32_t total_quantity = items.size();
 	SteamItemDef_t *generated_items = new SteamItemDef_t[total_quantity];
 
@@ -2520,7 +2539,7 @@ int32 Steam::generateItems(const PackedInt64Array items, const PackedInt32Array 
 		generated_items[i] = items[i];
 	}
 
-	uint32_t *this_quantity = (uint32_t*) quantity.ptr();
+	const uint32_t *this_quantity = quantity.is_empty() ? nullptr : (const uint32_t*) quantity.ptr();
 	if (SteamAPI_ISteamInventory_GenerateItems(SteamAPI_SteamInventory(), &new_inventory_handle, generated_items, this_quantity, items.size())) {
 		inventory_handle = new_inventory_handle;
 	}
@@ -2643,11 +2662,12 @@ Array Steam::getResultItems(int32 this_inventory_handle) {
 	Array items;
 	uint32_t size = 0;
 
+	if (this_inventory_handle == 0) {
+		this_inventory_handle = inventory_handle;
+	}
+
 	if (SteamAPI_ISteamInventory_GetResultItems(SteamAPI_SteamInventory(), (SteamInventoryResult_t)this_inventory_handle, NULL, &size)) {
 		SteamItemDetails_t *item_array = new SteamItemDetails_t[size];
-		if (this_inventory_handle == 0) {
-			this_inventory_handle = inventory_handle;
-		}
 		if (SteamAPI_ISteamInventory_GetResultItems(SteamAPI_SteamInventory(), (SteamInventoryResult_t)this_inventory_handle, item_array, &size)) {
 			for (uint32_t i = 0; i < size; i++) {
 				Dictionary item_info;
@@ -2784,13 +2804,14 @@ bool Steam::setPropertyString(uint64_t item_id, const String &name, const String
 // Steam Wallet if necessary, etc.
 void Steam::startPurchase(const PackedInt64Array items, const PackedInt32Array quantity) {
 	ERR_FAIL_COND_MSG(SteamAPI_SteamInventory() == nullptr, "Inventory class not found, Steam may not be initialized: startPurchase");
+	ERR_FAIL_COND_MSG(items.size() != quantity.size(), "Item and quantity counts must match: startPurchase");
 	uint32_t total_items = items.size();
 	SteamItemDef_t *purchases = new SteamItemDef_t[total_items];
 	for (uint32_t i = 0; i < total_items; i++) {
 		purchases[i] = items[i];
 	}
 
-	uint32_t *these_quantities = (uint32_t*) quantity.ptr();
+	const uint32_t *these_quantities = (const uint32_t*) quantity.ptr();
 	SteamAPICall_t api_call = SteamAPI_ISteamInventory_StartPurchase(SteamAPI_SteamInventory(), purchases, these_quantities, total_items);
 	callResultStartPurchase.Set(api_call, this, &Steam::inventory_start_purchase_result);
 	delete[] purchases;
@@ -3534,7 +3555,10 @@ int Steam::sendMessageToUser(uint64_t remote_steam_id, const PackedByteArray dat
 // (IPv4 or IPv6).
 uint32_t Steam::createListenSocketIP(String ip_address, Dictionary config_options) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, 0, "Networking Sockets class not found, Steam may not be initialized: createListenSocketIP");
-	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketIP(SteamAPI_SteamNetworkingSockets_SteamAPI(), getSteamIPFromString(ip_address), config_options.size(), convert_config_options(config_options));
+	std::vector<SteamNetworkingConfigValue_t> options;
+	std::vector<CharString> option_strings;
+	convert_config_options(config_options, options, option_strings);
+	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketIP(SteamAPI_SteamNetworkingSockets_SteamAPI(), getSteamIPFromString(ip_address), config_options.size(), options.data());
 	return listen_socket;
 }
 
@@ -3542,7 +3566,10 @@ uint32_t Steam::createListenSocketIP(String ip_address, Dictionary config_option
 // Valve network.
 uint32_t Steam::createListenSocketP2P(int virtual_port, Dictionary config_options) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, 0, "Networking Sockets class not found, Steam may not be initialized: createListenSocketP2P");
-	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2P(SteamAPI_SteamNetworkingSockets_SteamAPI(), virtual_port, config_options.size(), convert_config_options(config_options));
+	std::vector<SteamNetworkingConfigValue_t> options;
+	std::vector<CharString> option_strings;
+	convert_config_options(config_options, options, option_strings);
+	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2P(SteamAPI_SteamNetworkingSockets_SteamAPI(), virtual_port, config_options.size(), options.data());
 	return listen_socket;
 }
 
@@ -3551,7 +3578,10 @@ uint32_t Steam::createListenSocketP2P(int virtual_port, Dictionary config_option
 // steam backend.) The traffic is relayed over the Steam Datagram Relay network.
 uint32_t Steam::connectP2P(uint64_t remote_steam_id, int virtual_port, Dictionary config_options) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, 0, "Networking Sockets class not found, Steam may not be initialized: connectP2P");
-	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_ConnectP2P(SteamAPI_SteamNetworkingSockets_SteamAPI(), getIdentityFromSteamID(remote_steam_id), virtual_port, config_options.size(), convert_config_options(config_options));
+	std::vector<SteamNetworkingConfigValue_t> options;
+	std::vector<CharString> option_strings;
+	convert_config_options(config_options, options, option_strings);
+	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_ConnectP2P(SteamAPI_SteamNetworkingSockets_SteamAPI(), getIdentityFromSteamID(remote_steam_id), virtual_port, config_options.size(), options.data());
 	return listen_socket;
 }
 
@@ -3559,14 +3589,20 @@ uint32_t Steam::connectP2P(uint64_t remote_steam_id, int virtual_port, Dictionar
 // Used with createListenSocketIP.
 uint32_t Steam::connectByIPAddress(String ip_address_with_port, Dictionary config_options) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, 0, "Networking Sockets class not found, Steam may not be initialized: connectByIPAddress");
-	return SteamAPI_ISteamNetworkingSockets_ConnectByIPAddress(SteamAPI_SteamNetworkingSockets_SteamAPI(), getSteamIPFromString(ip_address_with_port), config_options.size(), convert_config_options(config_options));
+	std::vector<SteamNetworkingConfigValue_t> options;
+	std::vector<CharString> option_strings;
+	convert_config_options(config_options, options, option_strings);
+	return SteamAPI_ISteamNetworkingSockets_ConnectByIPAddress(SteamAPI_SteamNetworkingSockets_SteamAPI(), getSteamIPFromString(ip_address_with_port), config_options.size(), options.data());
 }
 
 // Client call to connect to a server hosted in a Valve data center, on the specified virtual port. You must have placed
 // a ticket for this server into the cache, or else this connect attempt will fail!
 uint32_t Steam::connectToHostedDedicatedServer(uint64_t remote_steam_id, int virtual_port, Dictionary config_options) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, 0, "Networking Sockets class not found, Steam may not be initialized: connectToHostedDedicatedServer");
-	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_ConnectToHostedDedicatedServer(SteamAPI_SteamNetworkingSockets_SteamAPI(), getIdentityFromSteamID(remote_steam_id), virtual_port, config_options.size(), convert_config_options(config_options));
+	std::vector<SteamNetworkingConfigValue_t> options;
+	std::vector<CharString> option_strings;
+	convert_config_options(config_options, options, option_strings);
+	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_ConnectToHostedDedicatedServer(SteamAPI_SteamNetworkingSockets_SteamAPI(), getIdentityFromSteamID(remote_steam_id), virtual_port, config_options.size(), options.data());
 	return listen_socket;
 }
 
@@ -3609,26 +3645,44 @@ Dictionary Steam::createSocketPair(bool loopback, uint64_t remote_steam_id1, uin
 PackedInt64Array Steam::sendMessages(uint32_t connection_handle, Array messages, int flags, bool delete_failed_messages) {
 	PackedInt64Array message_results;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, message_results, "Networking Sockets class not found, Steam may not be initialized: sendMessages");
+	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingUtils_SteamAPI() == nullptr, message_results, "Networking Utils class not found, Steam may not be initialized: sendMessages");
+	ERR_FAIL_COND_V_MSG(messages.size() > INT32_MAX, message_results, "Too many messages: sendMessages");
+	int total_messages = (int)messages.size();
+	if (total_messages == 0) {
+		return message_results;
+	}
+	for (int i = 0; i < total_messages; i++) {
+		ERR_FAIL_COND_V_MSG(messages[i].get_type() != Variant::PACKED_BYTE_ARRAY, message_results, "Messages must be PackedByteArray values: sendMessages");
+		PackedByteArray payload = messages[i];
+		ERR_FAIL_COND_V_MSG(payload.size() > k_cbMaxSteamNetworkingSocketsMessageSizeSend, message_results, "Message exceeds maximum send size: sendMessages");
+	}
 
-	size_t total_messages = messages.size();
-	SteamNetworkingMessage_t **sent_messages = new SteamNetworkingMessage_t *[total_messages];
-	for (size_t i = 0; i < total_messages; i++) {
-		SteamNetworkingMessage_t *message = SteamAPI_ISteamNetworkingUtils_AllocateMessage(SteamAPI_SteamNetworkingUtils_SteamAPI(), sizeof(messages[i]));
-		message->m_pData = messages[i];
+	std::vector<SteamNetworkingMessage_t *> sent_messages(total_messages, nullptr);
+	std::vector<int64> messages_output(total_messages);
+	for (int i = 0; i < total_messages; i++) {
+		PackedByteArray payload = messages[i];
+		SteamNetworkingMessage_t *message = SteamAPI_ISteamNetworkingUtils_AllocateMessage(SteamAPI_SteamNetworkingUtils_SteamAPI(), (int)payload.size());
+		if (message == nullptr) {
+			for (int j = 0; j < i; j++) {
+				SteamAPI_SteamNetworkingMessage_t_Release(sent_messages[j]);
+			}
+			ERR_FAIL_V_MSG(message_results, "Failed to allocate message: sendMessages");
+		}
+		if (payload.size() > 0) {
+			memcpy(message->m_pData, payload.ptr(), payload.size());
+		}
 		message->m_conn = (HSteamNetConnection)connection_handle;
 		message->m_nFlags = flags;
-
 		sent_messages[i] = message;
-		SteamAPI_SteamNetworkingMessage_t_Release(message);
 	}
 
-	int64 *messages_output = new int64[total_messages];
-	SteamAPI_ISteamNetworkingSockets_SendMessages(SteamAPI_SteamNetworkingSockets_SteamAPI(), total_messages, sent_messages, messages_output, delete_failed_messages);
-
-	for (size_t i = 0; i < total_messages; i++) {
+	SteamAPI_ISteamNetworkingSockets_SendMessages(SteamAPI_SteamNetworkingSockets_SteamAPI(), total_messages, sent_messages.data(), messages_output.data(), delete_failed_messages);
+	for (int i = 0; i < total_messages; i++) {
+		if (!delete_failed_messages && sent_messages[i] != nullptr) {
+			SteamAPI_SteamNetworkingMessage_t_Release(sent_messages[i]);
+		}
 		message_results.append((int64_t)messages_output[i]);
 	}
-	delete[] messages_output;
 	return message_results;
 }
 
@@ -3767,11 +3821,15 @@ Dictionary Steam::getConnectionInfo(uint32_t connection_handle) {
 Dictionary Steam::getDetailedConnectionStatus(uint32_t connection) {
 	Dictionary connection_status;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, connection_status, "Networking Sockets class not found, Steam may not be initialized: getDetailedConnectionStatus");
-	char buffer[STEAM_LARGE_BUFFER_SIZE];
-	int success = SteamAPI_ISteamNetworkingSockets_GetDetailedConnectionStatus(SteamAPI_SteamNetworkingSockets_SteamAPI(), (HSteamNetConnection)connection, buffer, STEAM_LARGE_BUFFER_SIZE);
-
+	PackedByteArray buffer;
+	ERR_FAIL_COND_V_MSG(buffer.resize(STEAM_LARGE_BUFFER_SIZE) != OK, connection_status, "Failed to allocate status buffer: getDetailedConnectionStatus");
+	int success = SteamAPI_ISteamNetworkingSockets_GetDetailedConnectionStatus(SteamAPI_SteamNetworkingSockets_SteamAPI(), (HSteamNetConnection)connection, (char *)buffer.ptrw(), (int)buffer.size());
+	if (success > 0) {
+		ERR_FAIL_COND_V_MSG(buffer.resize(success) != OK, connection_status, "Failed to allocate status buffer: getDetailedConnectionStatus");
+		success = SteamAPI_ISteamNetworkingSockets_GetDetailedConnectionStatus(SteamAPI_SteamNetworkingSockets_SteamAPI(), (HSteamNetConnection)connection, (char *)buffer.ptrw(), (int)buffer.size());
+	}
 	connection_status["success"] = success;
-	connection_status["status"] = buffer;
+	connection_status["status"] = success == 0 ? String((const char *)buffer.ptr()) : String();
 	return connection_status;
 }
 
@@ -3810,7 +3868,9 @@ String Steam::getListenSocketAddress(uint32_t socket, bool with_port) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, socket_address, "Networking Sockets class not found, Steam may not be initialized: getListenSocketAddress");
 	SteamNetworkingIPAddr address;
 	if (SteamAPI_ISteamNetworkingSockets_GetListenSocketAddress(SteamAPI_SteamNetworkingSockets_SteamAPI(), (HSteamListenSocket)socket, &address)) {
-		socket_address = getStringFromSteamIP(address);
+		char buffer[SteamNetworkingIPAddr::k_cchMaxString]{};
+		SteamAPI_SteamNetworkingIPAddr_ToString(&address, buffer, sizeof(buffer), with_port);
+		socket_address = buffer;
 	}
 	return socket_address;
 }
@@ -3975,7 +4035,7 @@ Dictionary Steam::getCertificateRequest() {
 	PackedByteArray certificate;
 	certificate.resize(512);
 	int cert_size = certificate.size();
-	SteamNetworkingErrMsg error_message;
+	SteamNetworkingErrMsg error_message{};
 	if (SteamAPI_ISteamNetworkingSockets_GetCertificateRequest(SteamAPI_SteamNetworkingSockets_SteamAPI(), &cert_size, certificate.ptrw(), error_message)) {
 		certificate.resize(cert_size);
 		cert_information["certificate"] = certificate;
@@ -3988,13 +4048,11 @@ Dictionary Steam::getCertificateRequest() {
 Dictionary Steam::setCertificate(const PackedByteArray &certificate) {
 	Dictionary certificate_data;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, certificate_data, "Networking Sockets class not found, Steam may not be initialized: setCertificate");
-	bool success = false;
-	SteamNetworkingErrMsg error_message;
-
-	if (SteamAPI_ISteamNetworkingSockets_SetCertificate(SteamAPI_SteamNetworkingSockets_SteamAPI(), (void *)certificate.ptr(), certificate.size(), error_message)) {
-		certificate_data["response"] = success;
-		certificate_data["error"] = error_message;
-	}
+	ERR_FAIL_COND_V_MSG(certificate.size() > INT32_MAX, certificate_data, "Certificate exceeds maximum size: setCertificate");
+	SteamNetworkingErrMsg error_message{};
+	bool success = SteamAPI_ISteamNetworkingSockets_SetCertificate(SteamAPI_SteamNetworkingSockets_SteamAPI(), certificate.ptr(), (int)certificate.size(), error_message);
+	certificate_data["response"] = success;
+	certificate_data["error"] = error_message;
 	return certificate_data;
 }
 
@@ -4040,7 +4098,7 @@ Dictionary Steam::getFakeIP(int first_port) {
 	PackedInt32Array ports;
 	ports.resize(SteamNetworkingFakeIPResult_t::k_nMaxReturnPorts);
 	for (size_t i = 0; i < SteamNetworkingFakeIPResult_t::k_nMaxReturnPorts; i++) {
-		ports.append(fake_ip_result.m_unPorts[i]);
+		ports.set(i, fake_ip_result.m_unPorts[i]);
 	}
 	fake_ip["ports"] = ports;
 	return fake_ip;
@@ -4050,7 +4108,10 @@ Dictionary Steam::getFakeIP(int first_port) {
 // this listen socket by calling ConnectByIPAddress.
 uint32_t Steam::createListenSocketP2PFakeIP(int fake_port, Dictionary config_options) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingSockets_SteamAPI() == nullptr, 0, "Networking Sockets class not found, Steam may not be initialized: createListenSocketP2PFakeIP");
-	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2PFakeIP(SteamAPI_SteamNetworkingSockets_SteamAPI(), fake_port, config_options.size(), convert_config_options(config_options));
+	std::vector<SteamNetworkingConfigValue_t> options;
+	std::vector<CharString> option_strings;
+	convert_config_options(config_options, options, option_strings);
+	uint32_t listen_socket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2PFakeIP(SteamAPI_SteamNetworkingSockets_SteamAPI(), fake_port, config_options.size(), options.data());
 	return listen_socket;
 }
 
@@ -4139,15 +4200,11 @@ int Steam::estimatePingTimeBetweenTwoLocations(PackedByteArray location1, Packed
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingUtils_SteamAPI() == nullptr, 0, "Networking Utils class not found, Steam may not be initialized: estimatePingTimeBetweenTwoLocations");
 	SteamNetworkPingLocation_t ping_location1;
 	SteamNetworkPingLocation_t ping_location2;
-	uint8_t *input_location_1 = (uint8_t *)location1.ptr();
-	for (int j = 0; j < 512; j++) {
-		ping_location1.m_data[j] = input_location_1[j];
-	}
+	ERR_FAIL_COND_V_MSG(location1.size() != (int64_t)sizeof(ping_location1.m_data), -1, "Invalid ping location size: estimatePingTimeBetweenTwoLocations");
+	memcpy(ping_location1.m_data, location1.ptr(), sizeof(ping_location1.m_data));
 
-	uint8_t *input_location_2 = (uint8_t *)location2.ptr();
-	for (int j = 0; j < 512; j++) {
-		ping_location2.m_data[j] = (uint8_t)input_location_2[j];
-	}
+	ERR_FAIL_COND_V_MSG(location2.size() != (int64_t)sizeof(ping_location2.m_data), -1, "Invalid ping location size: estimatePingTimeBetweenTwoLocations");
+	memcpy(ping_location2.m_data, location2.ptr(), sizeof(ping_location2.m_data));
 	return SteamAPI_ISteamNetworkingUtils_EstimatePingTimeBetweenTwoLocations(SteamAPI_SteamNetworkingUtils_SteamAPI(), ping_location1, ping_location2);
 }
 
@@ -4156,10 +4213,8 @@ int Steam::estimatePingTimeBetweenTwoLocations(PackedByteArray location1, Packed
 int Steam::estimatePingTimeFromLocalHost(PackedByteArray location) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingUtils_SteamAPI() == nullptr, 0, "Networking Utils class not found, Steam may not be initialized: estimatePingTimeFromLocalHost");
 	SteamNetworkPingLocation_t ping_location;
-	uint8_t *input_location = (uint8_t *)location.ptr();
-	for (int j = 0; j < 512; j++) {
-		ping_location.m_data[j] = input_location[j];
-	}
+	ERR_FAIL_COND_V_MSG(location.size() != (int64_t)sizeof(ping_location.m_data), -1, "Invalid ping location size: estimatePingTimeFromLocalHost");
+	memcpy(ping_location.m_data, location.ptr(), sizeof(ping_location.m_data));
 	return SteamAPI_ISteamNetworkingUtils_EstimatePingTimeFromLocalHost(SteamAPI_SteamNetworkingUtils_SteamAPI(), ping_location);
 }
 
@@ -4170,13 +4225,11 @@ String Steam::convertPingLocationToString(PackedByteArray location) {
 	String location_string = "";
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingUtils_SteamAPI() == nullptr, location_string, "Networking Utils class not found, Steam may not be initialized: convertPingLocationToString");
 	SteamNetworkPingLocation_t ping_location;
-	uint8_t *input_location = (uint8_t *)location.ptr();
-	for (int j = 0; j < 512; j++) {
-		ping_location.m_data[j] = input_location[j];
-	}
+	ERR_FAIL_COND_V_MSG(location.size() != (int64_t)sizeof(ping_location.m_data), location_string, "Invalid ping location size: convertPingLocationToString");
+	memcpy(ping_location.m_data, location.ptr(), sizeof(ping_location.m_data));
 
-	char buffer[512 + 1]{};
-	SteamAPI_ISteamNetworkingUtils_ConvertPingLocationToString(SteamAPI_SteamNetworkingUtils_SteamAPI(), ping_location, buffer, k_cchMaxSteamNetworkingPingLocationString);
+	char buffer[k_cchMaxSteamNetworkingPingLocationString]{};
+	SteamAPI_ISteamNetworkingUtils_ConvertPingLocationToString(SteamAPI_SteamNetworkingUtils_SteamAPI(), ping_location, buffer, sizeof(buffer));
 	location_string += buffer;
 	return location_string;
 }
@@ -4267,11 +4320,21 @@ Array Steam::getPOPList() {
 Dictionary Steam::getConfigValue(NetworkingConfigValue config_value, NetworkingConfigScope scope_type, uint32_t connection_handle) {
 	Dictionary config_info;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamNetworkingUtils_SteamAPI() == nullptr, config_info, "Networking Utils class not found, Steam may not be initialized: getConfigValue");
-	ESteamNetworkingConfigDataType data_type;
-	size_t buffer_size;
+	ESteamNetworkingConfigDataType data_type = (ESteamNetworkingConfigDataType)0;
+	size_t buffer_size = 0;
 	PackedByteArray config_result;
-	NetworkingGetConfigValueResult result = (NetworkingGetConfigValueResult)SteamAPI_ISteamNetworkingUtils_GetConfigValue(SteamAPI_SteamNetworkingUtils_SteamAPI(), (ESteamNetworkingConfigValue)config_value, (ESteamNetworkingConfigScope)scope_type, connection_handle, &data_type, &config_result, &buffer_size);
-
+	NetworkingGetConfigValueResult result = (NetworkingGetConfigValueResult)SteamAPI_ISteamNetworkingUtils_GetConfigValue(SteamAPI_SteamNetworkingUtils_SteamAPI(), (ESteamNetworkingConfigValue)config_value, (ESteamNetworkingConfigScope)scope_type, connection_handle, &data_type, nullptr, &buffer_size);
+	if (result == NETWORKING_GET_CONFIG_VALUE_BUFFER_TOO_SMALL) {
+		ERR_FAIL_COND_V_MSG(buffer_size > INT64_MAX, config_info, "Configuration value exceeds maximum buffer size: getConfigValue");
+		ERR_FAIL_COND_V_MSG(config_result.resize((int64_t)buffer_size) != OK, config_info, "Failed to allocate configuration buffer: getConfigValue");
+		result = (NetworkingGetConfigValueResult)SteamAPI_ISteamNetworkingUtils_GetConfigValue(SteamAPI_SteamNetworkingUtils_SteamAPI(), (ESteamNetworkingConfigValue)config_value, (ESteamNetworkingConfigScope)scope_type, connection_handle, &data_type, config_result.ptrw(), &buffer_size);
+		if ((result == NETWORKING_GET_CONFIG_VALUE_OK || result == NETWORKING_GET_CONFIG_VALUE_OK_INHERITED) && buffer_size <= (size_t)config_result.size()) {
+			config_result.resize((int64_t)buffer_size);
+		}
+		else {
+			config_result.clear();
+		}
+	}
 	config_info["result"] = result;
 	config_info["type"] = data_type;
 	config_info["value"] = config_result;
@@ -4456,15 +4519,16 @@ bool Steam::destroyBeacon(uint64_t beacon_id) {
 Array Steam::getAvailableBeaconLocations(uint32_t max_locations) {
 	Array beacon_locations;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamParties() == nullptr, beacon_locations, "Parties class not found, Steam may not be initialized: getAvailableBeaconLocations");
+	if (max_locations == 0) {
+		return beacon_locations;
+	}
 	uint32_t locations = 0;
-	SteamPartyBeaconLocation_t beacons[256];
-	if (SteamAPI_ISteamParties_GetNumAvailableBeaconLocations(SteamAPI_SteamParties(), &locations)) {
-		if (max_locations < locations) {
-			max_locations = locations;
-		}
-
-		if (SteamAPI_ISteamParties_GetAvailableBeaconLocations(SteamAPI_SteamParties(), beacons, max_locations)) {
-			for (uint32_t i = 0; i < max_locations; i++) {
+	if (SteamAPI_ISteamParties_GetNumAvailableBeaconLocations(SteamAPI_SteamParties(), &locations) && locations > 0) {
+		ERR_FAIL_COND_V_MSG(locations > INT32_MAX / sizeof(SteamPartyBeaconLocation_t), beacon_locations, "Beacon location count exceeds maximum buffer size: getAvailableBeaconLocations");
+		std::vector<SteamPartyBeaconLocation_t> beacons(locations);
+		if (SteamAPI_ISteamParties_GetAvailableBeaconLocations(SteamAPI_SteamParties(), beacons.data(), locations)) {
+			uint32_t returned_locations = max_locations < locations ? max_locations : locations;
+			for (uint32_t i = 0; i < returned_locations; i++) {
 				Dictionary beacon_data;
 				beacon_data["type"] = beacons[i].m_eType;
 				beacon_data["location_id"] = (uint64_t)beacons[i].m_ulLocationID;
@@ -4563,28 +4627,8 @@ void Steam::onReservationCompleted(uint64_t beacon_id, uint64_t steam_id) {
 // hot_x - The X coordinate of the cursor hot spot in pixels, offset from the left of the cursor
 // hot_y - The Y coordinate of the cursor hot spot in pixels, offset from the top of the cursor
 // pitch - The distance between pixel rows in bytes, defaults to nWidth * 4
-Dictionary Steam::createMouseCursor(int width, int height, int hot_x, int hot_y, int pitch) {
-	Dictionary mouse_cursor;
-	ERR_FAIL_COND_V_MSG(SteamAPI_SteamRemotePlay() == nullptr, mouse_cursor, "Remote Play class not found, Steam may not be initialized: createMouseCursor");
-	const void *cursor_pixels = nullptr;
-	uint32_t mouse_cursor_id = SteamAPI_ISteamRemotePlay_CreateMouseCursor(SteamAPI_SteamRemotePlay(), width, height, hot_x, hot_y, &cursor_pixels, pitch);
-	mouse_cursor["id"] = mouse_cursor_id;
-
-	unsigned int pixel_count = width * height;
-	PackedByteArray rgba_data;
-	rgba_data.resize(pixel_count * 4);
-	const uint8_t *bgra = (const uint8_t *)cursor_pixels;
-	uint8_t *rgba = rgba_data.ptrw();
-
-	// Loop to swap B and R channels for the image
-	for (unsigned int i = 0; i < pixel_count; i++) {
-		rgba[i * 4 + 0] = bgra[i * 4 + 2]; // R = B
-		rgba[i * 4 + 1] = bgra[i * 4 + 1]; // G = G
-		rgba[i * 4 + 2] = bgra[i * 4 + 0]; // B = R
-		rgba[i * 4 + 3] = bgra[i * 4 + 3]; // A = A
-	}
-	mouse_cursor["cursor_pixels"] = rgba_data;
-	return mouse_cursor;
+Dictionary Steam::createMouseCursor(int, int, int, int, int) {
+	ERR_FAIL_V_MSG(Dictionary(), "Cursor pixel input is required but unsupported: createMouseCursor");
 }
 
 // Make mouse and keyboard input for Remote Play Together sessions available via GetInput() instead of being merged with
@@ -4608,8 +4652,18 @@ Array Steam::getInput(uint32_t max_events) {
 	Array remote_inputs;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamRemotePlay() == nullptr, remote_inputs, "Remote Play class not found, Steam may not be initialized: getInput");
 
-	RemotePlayInput_t *these_remote_inputs = nullptr;
-	uint32_t returned_inputs = SteamAPI_ISteamRemotePlay_GetInput(SteamAPI_SteamRemotePlay(), these_remote_inputs, max_events);
+	if (max_events == 0) {
+		return remote_inputs;
+	}
+	uint32_t available_inputs = SteamAPI_ISteamRemotePlay_GetInput(SteamAPI_SteamRemotePlay(), nullptr, 0);
+	uint32_t input_count = max_events < available_inputs ? max_events : available_inputs;
+	if (input_count == 0) {
+		return remote_inputs;
+	}
+	ERR_FAIL_COND_V_MSG(input_count > INT32_MAX / sizeof(RemotePlayInput_t), remote_inputs, "Input event count exceeds maximum buffer size: getInput");
+	std::vector<RemotePlayInput_t> these_remote_inputs(input_count);
+	uint32_t returned_inputs = SteamAPI_ISteamRemotePlay_GetInput(SteamAPI_SteamRemotePlay(), these_remote_inputs.data(), input_count);
+	ERR_FAIL_COND_V_MSG(returned_inputs > input_count, remote_inputs, "Input event count exceeds buffer capacity: getInput");
 	for (uint32_t i = 0; i < returned_inputs; i++) {
 		Dictionary new_event;
 		new_event["session_id"] = these_remote_inputs[i].m_unSessionID;
@@ -4838,22 +4892,18 @@ void Steam::fileShare(const String &file) {
 // Write to given file from Steam Cloud.
 bool Steam::fileWrite(const String &file, PackedByteArray data, int32_t size) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamRemoteStorage() == nullptr, false, "Remote Storage class not found, Steam may not be initialized: fileWrite");
-	int32_t data_size = data.size();
-	if (size > 0) {
-		data_size = size;
-	}
-	return SteamAPI_ISteamRemoteStorage_FileWrite(SteamAPI_SteamRemoteStorage(), file.utf8().get_data(), data.ptr(), data_size);
+	int64_t data_size = size == 0 ? data.size() : size;
+	ERR_FAIL_COND_V_MSG(data_size < 0 || data_size > data.size() || data_size > INT32_MAX, false, "Invalid file write size: fileWrite");
+	return SteamAPI_ISteamRemoteStorage_FileWrite(SteamAPI_SteamRemoteStorage(), file.utf8().get_data(), data.ptr(), (int32_t)data_size);
 }
 
 // Creates a new file and asynchronously writes the raw byte data to the Steam Cloud, and then closes the file. If the
 // target file already exists, it is overwritten.
 void Steam::fileWriteAsync(const String &file, PackedByteArray data, int32_t size) {
 	ERR_FAIL_COND_MSG(SteamAPI_SteamRemoteStorage() == nullptr, "Remote Storage class not found, Steam may not be initialized: fileWriteAsync");
-	int32_t data_size = data.size();
-	if (size > 0) {
-		data_size = size;
-	}
-	SteamAPICall_t api_call = SteamAPI_ISteamRemoteStorage_FileWriteAsync(SteamAPI_SteamRemoteStorage(), file.utf8().get_data(), data.ptr(), data_size);
+	int64_t data_size = size == 0 ? data.size() : size;
+	ERR_FAIL_COND_MSG(data_size < 0 || data_size > data.size() || data_size > UINT32_MAX, "Invalid file write size: fileWriteAsync");
+	SteamAPICall_t api_call = SteamAPI_ISteamRemoteStorage_FileWriteAsync(SteamAPI_SteamRemoteStorage(), file.utf8().get_data(), data.ptr(), (uint32_t)data_size);
 	callResultFileWriteAsyncComplete.Set(api_call, this, &Steam::file_write_async_complete);
 }
 
@@ -4883,7 +4933,8 @@ uint64_t Steam::fileWriteStreamOpen(const String &file) {
 // Writes a blob of data to the file write stream.
 bool Steam::fileWriteStreamWriteChunk(uint64_t write_handle, PackedByteArray data) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamRemoteStorage() == nullptr, false, "Remote Storage class not found, Steam may not be initialized: fileWriteStreamWriteChunk");
-	return SteamAPI_ISteamRemoteStorage_FileWriteStreamWriteChunk(SteamAPI_SteamRemoteStorage(), (UGCFileWriteStreamHandle_t)write_handle, data.ptr(), data.size());
+	ERR_FAIL_COND_V_MSG(data.size() > INT32_MAX, false, "File chunk exceeds maximum size: fileWriteStreamWriteChunk");
+	return SteamAPI_ISteamRemoteStorage_FileWriteStreamWriteChunk(SteamAPI_SteamRemoteStorage(), (UGCFileWriteStreamHandle_t)write_handle, data.ptr(), (int32_t)data.size());
 }
 
 // Gets the number of cached UGC.
@@ -5045,8 +5096,11 @@ void Steam::ugcDownloadToLocation(uint64_t content, const String &location, uint
 PackedByteArray Steam::ugcRead(uint64_t content, int32_t data_size, uint32_t offset, UGCReadAction action) {
 	PackedByteArray file_contents;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamRemoteStorage() == nullptr, file_contents, "Remote Storage class not found, Steam may not be initialized: setSyncPlatforms");
-	file_contents.resize(data_size);
-	SteamAPI_ISteamRemoteStorage_UGCRead(SteamAPI_SteamRemoteStorage(), (UGCHandle_t)content, file_contents.ptrw(), data_size, offset, (EUGCReadAction)action);
+	ERR_FAIL_COND_V_MSG(data_size < 0, file_contents, "Invalid read size: ugcRead");
+	ERR_FAIL_COND_V_MSG(file_contents.resize(data_size) != OK, file_contents, "Failed to allocate read buffer: ugcRead");
+	int32_t bytes_read = SteamAPI_ISteamRemoteStorage_UGCRead(SteamAPI_SteamRemoteStorage(), (UGCHandle_t)content, file_contents.ptrw(), data_size, offset, (EUGCReadAction)action);
+	ERR_FAIL_COND_V_MSG(bytes_read < 0 || bytes_read > data_size, PackedByteArray(), "Failed to read UGC data: ugcRead");
+	file_contents.resize(bytes_read);
 	return file_contents;
 }
 
@@ -5430,6 +5484,7 @@ void Steam::getAppDependencies(uint64_t published_file_id) {
 // Returns the ids of the items downloaded.
 PackedInt64Array Steam::getDownloadedItems(uint32_t max_entries) {
 	PackedInt64Array downloaded_items;
+	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUGC() == nullptr, downloaded_items, "UGC class not found, Steam may not be initialized: getDownloadedItems");
 	PublishedFileId_t *items_downloaded = new PublishedFileId_t[max_entries];
 	uint32_t returned_entries = 0;
 	returned_entries = SteamAPI_ISteamUGC_GetDownloadedItems(SteamAPI_SteamUGC(), items_downloaded, max_entries);
@@ -5537,14 +5592,13 @@ Dictionary Steam::getQueryUGCAdditionalPreview(uint64_t query_handle, uint32_t i
 Dictionary Steam::getQueryUGCChildren(uint64_t query_handle, uint32_t index, uint32_t child_count) {
 	Dictionary children;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUGC() == nullptr, children, "UGC class not found, Steam may not be initialized: getQueryUGCChildren");
-	PackedVector2Array vec;
-	vec.resize(child_count);
-	bool success = SteamAPI_ISteamUGC_GetQueryUGCChildren(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle, index, (PublishedFileId_t *)vec.ptrw(), child_count);
+	std::vector<PublishedFileId_t> child_ids(child_count);
+	bool success = SteamAPI_ISteamUGC_GetQueryUGCChildren(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle, index, child_ids.data(), child_count);
 	if (success) {
 		Array godot_arr;
 		godot_arr.resize(child_count);
 		for (uint32_t i = 0; i < child_count; i++) {
-			godot_arr[i] = vec[i];
+			godot_arr[i] = (uint64_t)child_ids[i];
 		}
 
 		children["success"] = success;
@@ -5558,13 +5612,13 @@ Dictionary Steam::getQueryUGCChildren(uint64_t query_handle, uint32_t index, uin
 Dictionary Steam::getQueryUGCContentDescriptors(uint64_t query_handle, uint32_t index, uint32_t max_entries) {
 	Dictionary descriptors;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUGC() == nullptr, descriptors, "UGC class not found, Steam may not be initialized: getQueryUGCContentDescriptors");
-	PackedVector2Array vec;
-	vec.resize(max_entries);
-	uint32_t result = SteamAPI_ISteamUGC_GetQueryUGCContentDescriptors(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle, index, (EUGCContentDescriptorID *)vec.ptrw(), max_entries);
+	std::vector<EUGCContentDescriptorID> descriptor_ids(max_entries);
+	uint32_t result = SteamAPI_ISteamUGC_GetQueryUGCContentDescriptors(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle, index, descriptor_ids.data(), max_entries);
 	Array descriptor_array;
-	descriptor_array.resize(max_entries);
-	for (uint32_t i = 0; i < max_entries; i++) {
-		descriptor_array[i] = vec[i];
+	uint32_t count = MIN(result, max_entries);
+	descriptor_array.resize(count);
+	for (uint32_t i = 0; i < count; i++) {
+		descriptor_array[i] = (int)descriptor_ids[i];
 	}
 	descriptors["result"] = result;
 	descriptors["handle"] = query_handle;
@@ -5729,9 +5783,9 @@ Array Steam::getSubscribedItems(bool include_locally_disabled) {
 Dictionary Steam::getSupportedGameVersionData(uint64_t query_handle, uint32_t index, uint32_t version_index) {
 	Dictionary supported_version;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUGC() == nullptr, supported_version, "UGC class not found, Steam may not be initialized: getSupportedGameVersionData");
-	char branch_min[STEAM_BUFFER_SIZE];
-	char branch_max[STEAM_BUFFER_SIZE];
-	uint32_t branch_size = 0;
+	char branch_min[STEAM_BUFFER_SIZE]{};
+	char branch_max[STEAM_BUFFER_SIZE]{};
+	uint32_t branch_size = sizeof(branch_min);
 	if (SteamAPI_ISteamUGC_GetSupportedGameVersionData(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle, index, version_index, branch_min, branch_max, branch_size)) {
 		supported_version["min"] = branch_min;
 		supported_version["max"] = branch_max;
@@ -5744,11 +5798,10 @@ Dictionary Steam::getSupportedGameVersionData(uint64_t query_handle, uint32_t in
 Array Steam::getUserContentDescriptorPreferences(uint32_t max_entries) {
 	Array descriptors;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUGC() == nullptr, descriptors, "UGC class not found, Steam may not be initialized: getUserContentDescriptorPreferences");
-	EUGCContentDescriptorID *descriptor_list = new EUGCContentDescriptorID[max_entries];
-	// What is this actually returning?
-	SteamAPI_ISteamUGC_GetUserContentDescriptorPreferences(SteamAPI_SteamUGC(), descriptor_list, max_entries);
-	for (uint32_t i = 0; i < max_entries; i++) {
-		descriptors.append(descriptor_list[i]);
+	std::vector<EUGCContentDescriptorID> descriptor_list(max_entries);
+	uint32_t count = SteamAPI_ISteamUGC_GetUserContentDescriptorPreferences(SteamAPI_SteamUGC(), descriptor_list.data(), max_entries);
+	for (uint32_t i = 0; i < MIN(count, max_entries); i++) {
+		descriptors.append((int)descriptor_list[i]);
 	}
 	return descriptors;
 }
@@ -5771,7 +5824,11 @@ void Steam::getWorkshopEULAStatus() {
 // Releases a UGC query handle when you are done with it to free up memory.
 bool Steam::releaseQueryUGCRequest(uint64_t query_handle) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUGC() == nullptr, false, "UGC class not found, Steam may not be initialized: releaseQueryUGCRequest");
-	return SteamAPI_ISteamUGC_ReleaseQueryUGCRequest(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle);
+	bool success = SteamAPI_ISteamUGC_ReleaseQueryUGCRequest(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle);
+	if (success) {
+		callResultsUGCQueryCompleted.erase(query_handle);
+	}
+	return success;
 }
 
 // Remove all existing key-value tags (you can add new ones via the addItemKeyValueTag function).
@@ -5828,8 +5885,10 @@ bool Steam::removeItemPreview(uint64_t update_handle, uint32_t index) {
 // Send a UGC query to Steam.
 void Steam::sendQueryUGCRequest(uint64_t query_handle) {
 	ERR_FAIL_COND_MSG(SteamAPI_SteamUGC() == nullptr, "UGC class not found, Steam may not be initialized: sendQueryUGCRequest");
+	ERR_FAIL_COND_MSG(callResultsUGCQueryCompleted.count(query_handle) != 0, "Query is already pending: sendQueryUGCRequest");
 	SteamAPICall_t api_call = SteamAPI_ISteamUGC_SendQueryUGCRequest(SteamAPI_SteamUGC(), (UGCQueryHandle_t)query_handle);
-	callResultUGCQueryCompleted.Set(api_call, this, &Steam::ugc_query_completed);
+	ERR_FAIL_COND_MSG(api_call == k_uAPICallInvalid, "Invalid API call: sendQueryUGCRequest");
+	callResultsUGCQueryCompleted[query_handle].Set(api_call, this, &Steam::ugc_query_completed);
 }
 
 // Admin queries return hidden items.
@@ -5937,7 +5996,9 @@ bool Steam::setItemsDisabledLocally(PackedInt64Array published_file_ids, bool di
 	for (uint32_t i = 0; i < file_count; i++) {
 		file_ids[i] = (uint64_t)published_file_ids[i];
 	}
-	return SteamAPI_ISteamUGC_SetItemsDisabledLocally(SteamAPI_SteamUGC(), file_ids, file_count, disabled_locally);
+	bool success = SteamAPI_ISteamUGC_SetItemsDisabledLocally(SteamAPI_SteamUGC(), file_ids, file_count, disabled_locally);
+	delete[] file_ids;
+	return success;
 }
 
 // Sets the language to return the title and description in for the items on a pending UGC Query.
@@ -6030,7 +6091,9 @@ bool Steam::setSubscriptionsLoadOrder(PackedInt64Array published_file_ids) {
 	for (uint32_t i = 0; i < file_count; i++) {
 		file_ids[i] = (uint64_t)published_file_ids[i];
 	}
-	return SteamAPI_ISteamUGC_SetSubscriptionsLoadOrder(SteamAPI_SteamUGC(), file_ids, file_count);
+	bool success = SteamAPI_ISteamUGC_SetSubscriptionsLoadOrder(SteamAPI_SteamUGC(), file_ids, file_count);
+	delete[] file_ids;
+	return success;
 }
 
 // Set the time range this item was created.
@@ -6171,6 +6234,7 @@ void Steam::advertiseGame(const String &server_ip, int port) {
 // Authenticate the ticket from the entity Steam ID to be sure it is valid and isn't reused.
 Steam::BeginAuthSessionResult Steam::beginAuthSession(PackedByteArray ticket, int ticket_size, uint64_t steam_id) {
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUser() == nullptr, BeginAuthSessionResult(-1), "User class not found, Steam may not be initialized: beginAuthSession");
+	ERR_FAIL_COND_V_MSG(ticket_size < 0 || ticket_size > ticket.size(), BEGIN_AUTH_SESSION_RESULT_INVALID_TICKET, "Invalid auth ticket size: beginAuthSession");
 	return (BeginAuthSessionResult)SteamAPI_ISteamUser_BeginAuthSession(SteamAPI_SteamUser(), ticket.ptr(), ticket_size, steam_id);
 }
 
@@ -6218,6 +6282,12 @@ Dictionary Steam::getAuthSessionTicket(uint64_t remote_steam_id) {
 	else {
 		id = SteamAPI_ISteamUser_GetAuthSessionTicket(SteamAPI_SteamUser(), buffer.ptrw(), ticket_size, &ticket_size, NULL);
 	}
+	// Return only the bytes Steam produced; an invalid handle yields no ticket.
+	if (id == 0 || ticket_size > 1024) {
+		id = 0;
+		ticket_size = 0;
+	}
+	buffer.resize(ticket_size);
 	auth_ticket["id"] = id;
 	auth_ticket["buffer"] = buffer;
 	auth_ticket["size"] = ticket_size;
@@ -6327,7 +6397,9 @@ Dictionary Steam::initiateGameConnection(uint64_t server_id, String server_ip, u
 	PackedByteArray auth;
 	int auth_size = 2048;
 	auth.resize(auth_size);
-	if (SteamAPI_ISteamUser_InitiateGameConnection_DEPRECATED(SteamAPI_SteamUser(), &auth, auth_size, server_id, getIPFromString(server_ip), server_port, secure) > 0) {
+	int written = SteamAPI_ISteamUser_InitiateGameConnection_DEPRECATED(SteamAPI_SteamUser(), auth.ptrw(), auth_size, server_id, getIPFromString(server_ip), server_port, secure);
+	if (written > 0 && written <= auth_size) {
+		auth.resize(written);
 		connection["auth_blob"] = auth;
 		connection["server_id"] = server_id;
 		connection["server_ip"] = server_ip;
@@ -6584,10 +6656,9 @@ double Steam::getGlobalStatFloat(const String &stat_name) {
 PackedInt64Array Steam::getGlobalStatIntHistory(const String &stat_name) {
 	PackedInt64Array history_ints;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUserStats() == nullptr, history_ints, "User Stats class not found, Steam may not be initialized: getGlobalStatIntHistory");
-	uint32_t history_size = 0;
-	int64 *history = nullptr;
-	int32_t histories = SteamAPI_ISteamUserStats_GetGlobalStatHistoryInt64(SteamAPI_SteamUserStats(), stat_name.utf8().get_data(), history, history_size);
-	for (int32_t i = 0; i < histories; i++) {
+	int64 history[60]{};
+	int32_t histories = SteamAPI_ISteamUserStats_GetGlobalStatHistoryInt64(SteamAPI_SteamUserStats(), stat_name.utf8().get_data(), history, sizeof(history));
+	for (int32_t i = 0; i < MIN(histories, 60); i++) {
 		history_ints.append(history[i]);
 	}
 	return history_ints;
@@ -6597,10 +6668,9 @@ PackedInt64Array Steam::getGlobalStatIntHistory(const String &stat_name) {
 PackedFloat64Array Steam::getGlobalStatFloatHistory(const String &stat_name) {
 	PackedFloat64Array history_floats;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUserStats() == nullptr, history_floats, "User Stats class not found, Steam may not be initialized: getGlobalStatFloatHistory");
-	uint32_t history_size = 0;
-	double *history = nullptr;
-	int32_t histories = SteamAPI_ISteamUserStats_GetGlobalStatHistoryDouble(SteamAPI_SteamUserStats(), stat_name.utf8().get_data(), history, history_size);
-	for (int32_t i = 0; i < histories; i++) {
+	double history[60]{};
+	int32_t histories = SteamAPI_ISteamUserStats_GetGlobalStatHistoryDouble(SteamAPI_SteamUserStats(), stat_name.utf8().get_data(), history, sizeof(history));
+	for (int32_t i = 0; i < MIN(histories, 60); i++) {
 		history_floats.append(history[i]);
 	}
 	return history_floats;
@@ -6921,8 +6991,8 @@ Dictionary Steam::getImageRGBA(int image_handle) {
 Dictionary Steam::getImageSize(int image_handle) {
 	Dictionary image_data;
 	ERR_FAIL_COND_V_MSG(SteamAPI_SteamUtils() == nullptr, image_data, "Utils class not found, Steam may not be initialized: getImageSize");
-	uint32_t width;
-	uint32_t height;
+	uint32_t width = 0;
+	uint32_t height = 0;
 	image_data["success"] = SteamAPI_ISteamUtils_GetImageSize(SteamAPI_SteamUtils(), image_handle, &width, &height);
 	image_data["width"] = width;
 	image_data["height"] = height;
@@ -7150,7 +7220,9 @@ void Steam::file_details_result(FileDetailsResult_t *file_data) {
 	uint32_t result = file_data->m_eResult;
 	uint64_t file_size = file_data->m_ulFileSize;
 	uint32_t flags = file_data->m_unFlags;
-	uint8_t *file_hash = file_data->m_FileSHA;
+	PackedByteArray file_hash;
+	file_hash.resize(sizeof(file_data->m_FileSHA));
+	memcpy(file_hash.ptrw(), file_data->m_FileSHA, sizeof(file_data->m_FileSHA));
 	emit_signal("file_details_result", result, file_size, file_hash, flags);
 }
 
@@ -7233,7 +7305,7 @@ void Steam::friend_rich_presence_update(FriendRichPresenceUpdate_t *call_data) {
 void Steam::connected_chat_join(GameConnectedChatJoin_t *call_data) {
 	uint64_t chat_id = call_data->m_steamIDClanChat.ConvertToUint64();
 	uint64_t steam_id = call_data->m_steamIDUser.ConvertToUint64();
-	emit_signal("connected_chat_joined", chat_id, steam_id);
+	emit_signal("connected_chat_join", chat_id, steam_id);
 }
 
 // Called when a user has left a Steam group chat that the we are in.
@@ -7242,7 +7314,7 @@ void Steam::connected_chat_leave(GameConnectedChatLeave_t *call_data) {
 	uint64_t steam_id = call_data->m_steamIDUser.ConvertToUint64();
 	bool kicked = call_data->m_bKicked;
 	bool dropped = call_data->m_bDropped;
-	emit_signal("connected_chat_left", chat_id, steam_id, kicked, dropped);
+	emit_signal("connected_chat_leave", chat_id, steam_id, kicked, dropped);
 }
 
 // Called when a chat message has been received in a Steam group chat that we are in.
@@ -7311,7 +7383,7 @@ void Steam::change_server_requested(GameServerChangeRequested_t *call_data) {
 void Steam::join_clan_chat_complete(JoinClanChatRoomCompletionResult_t *call_data) {
 	uint64_t chat_id = call_data->m_steamIDClanChat.ConvertToUint64();
 	EChatRoomEnterResponse response = call_data->m_eChatRoomEnterResponse;
-	emit_signal("chat_join_complete", chat_id, response);
+	emit_signal("join_clan_chat_complete", chat_id, response);
 }
 
 // Signal for a user change
@@ -7348,6 +7420,9 @@ void Steam::equipped_profile_items_changed(EquippedProfileItemsChanged_t *call_d
 void Steam::html_browser_restarted(HTML_BrowserRestarted_t *call_data) {
 	uint32_t browser_handle = call_data->unBrowserHandle;
 	uint32_t old_browser_handle = call_data->unOldBrowserHandle;
+	if (current_browser_handle == old_browser_handle) {
+		current_browser_handle = browser_handle;
+	}
 	emit_signal("html_browser_restarted", browser_handle, old_browser_handle);
 }
 
@@ -7379,9 +7454,6 @@ void Steam::html_file_open_dialog(HTML_FileOpenDialog_t *call_data) {
 	current_browser_handle = call_data->unBrowserHandle;
 	const String &title = call_data->pchTitle;
 	const String &initial_file = call_data->pchInitialFile;
-	// Allows you to react to a page wanting to open a file load dialog. NOTE: You MUST call this in response to a
-	// HTML_FileOpenDialog_t callback. So it is added here unless there is a case to use it separately.
-	SteamAPI_ISteamHTMLSurface_FileLoadDialogResponse(SteamAPI_SteamHTMLSurface(), current_browser_handle, &call_data->pchInitialFile);
 	emit_signal("html_file_open_dialog", current_browser_handle, title, initial_file);
 }
 
@@ -7943,7 +8015,7 @@ void Steam::fake_ip_result(SteamNetworkingFakeIPResult_t *call_data) {
 	PackedInt32Array port_list;
 	port_list.resize(SteamNetworkingFakeIPResult_t::k_nMaxReturnPorts);
 	for (uint16_t i = 0; i < SteamNetworkingFakeIPResult_t::k_nMaxReturnPorts; i++) {
-		port_list.append(call_data->m_unPorts[i]);
+		port_list.set(i, call_data->m_unPorts[i]);
 	}
 	emit_signal("fake_ip_result", result, getSteamIDFromIdentity(call_data->m_identity), getStringFromIP(fake_ip), port_list);
 }
@@ -8017,7 +8089,7 @@ void Steam::parental_setting_changed(SteamParentalSettingsChanged_t *call_data) 
 void Steam::reservation_notification(ReservationNotificationCallback_t *call_data) {
 	uint64_t beacon_id = call_data->m_ulBeaconID;
 	uint64_t steam_id = call_data->m_steamIDJoiner.ConvertToUint64();
-	emit_signal("reservation_notifications", beacon_id, steam_id);
+	emit_signal("reservation_notification", beacon_id, steam_id);
 }
 
 // Notification that the list of available locations for posting a beacon has been updated.
@@ -8046,7 +8118,7 @@ void Steam::remote_play_session_avatar_loaded(SteamRemotePlaySessionAvatarLoaded
 	int image_index = call_data->m_iImage;
 	int width = call_data->m_iWide;
 	int height = call_data->m_iTall;
-	emit_signal("remote_play_session_avatar_loaded", session_id);
+	emit_signal("remote_play_session_avatar_loaded", session_id, image_index, width, height);
 }
 
 // The session ID of the session that just connected.
@@ -8249,15 +8321,22 @@ void Steam::user_stats_unloaded(UserStatsUnloaded_t *call_data) {
 // Called when the big picture gamepad text input has been closed.
 void Steam::gamepad_text_input_dismissed(GamepadTextInputDismissed_t *call_data) {
 	bool was_submitted = call_data->m_bSubmitted;
-	const uint32_t buffer_length = 1024;
-	char text[buffer_length + 1]{};
-	uint32_t length = 0;
+	String entered_text;
 	uint32_t app_id = call_data->m_unAppID;
 	if (was_submitted) {
-		SteamAPI_ISteamUtils_GetEnteredGamepadTextInput(SteamAPI_SteamUtils(), text, buffer_length);
-		length = SteamAPI_ISteamUtils_GetEnteredGamepadTextLength(SteamAPI_SteamUtils());
+		uint32_t length = SteamAPI_ISteamUtils_GetEnteredGamepadTextLength(SteamAPI_SteamUtils());
+		if (length < INT32_MAX) {
+			std::vector<char> text(length + 1, '\0');
+			was_submitted = SteamAPI_ISteamUtils_GetEnteredGamepadTextInput(SteamAPI_SteamUtils(), text.data(), (uint32_t)text.size());
+			if (was_submitted) {
+				entered_text = String::utf8(text.data(), (int)length);
+			}
+		}
+		else {
+			was_submitted = false;
+		}
 	}
-	emit_signal("gamepad_text_input_dismissed", was_submitted, String::utf8(text, (int)length), app_id);
+	emit_signal("gamepad_text_input_dismissed", was_submitted, entered_text, app_id);
 }
 
 // Called when the country of the user changed. The country should be updated with getIPCountry.
@@ -8398,7 +8477,7 @@ void Steam::get_follower_count(FriendsGetFollowerCount_t *call_data, bool io_fai
 	EResult result = call_data->m_eResult;
 	uint64_t steam_id = call_data->m_steamID.ConvertToUint64();
 	int count = call_data->m_nCount;
-	emit_signal("follower_count", result, steam_id, count);
+	emit_signal("get_follower_count", result, steam_id, count);
 }
 
 // Returns the result of isFollowing.
@@ -8441,7 +8520,7 @@ void Steam::inventory_eligible_promo_item(SteamInventoryEligiblePromoItemDefIDs_
 		}
 	}
 	delete[] id_array;
-	emit_signal("inventory_eligible_promo_Item", result, cached, definitions);
+	emit_signal("inventory_eligible_promo_item", result, cached, definitions);
 }
 
 // Returned after StartPurchase is called.
@@ -8749,6 +8828,15 @@ void Steam::stop_playtime_tracking(StopPlaytimeTrackingResult_t *call_data, bool
 
 // Called when a UGC query request completes.
 void Steam::ugc_query_completed(SteamUGCQueryCompleted_t *call_data, bool io_failure) {
+	// The SDK marks the completed call inactive before invoking this handler.
+	for (auto it = callResultsUGCQueryCompleted.begin(); it != callResultsUGCQueryCompleted.end();) {
+		if (!it->second.IsActive()) {
+			it = callResultsUGCQueryCompleted.erase(it);
+		}
+		else {
+			++it;
+		}
+	}
 	ERR_FAIL_COND_MSG(io_failure, "ugc_query_completed signal failed internally");
 	UGCQueryHandle_t handle = call_data->m_handle;
 	EResult result = call_data->m_eResult;
@@ -8844,11 +8932,10 @@ void Steam::market_eligibility_response(MarketEligibilityResponse_t *call_data, 
 
 // Called when a connection attempt has failed. This will occur periodically if the Steam client is not connected, and
 // has failed when retrying to establish a connection.
-void Steam::steam_server_connect_failed(SteamServerConnectFailure_t *call_data, bool io_failure) {
-	ERR_FAIL_COND_MSG(io_failure, "steam_server_connect_failed signal failed internally");
+void Steam::steam_server_connect_failed(SteamServerConnectFailure_t *call_data) {
 	int result = call_data->m_eResult;
 	bool retrying = call_data->m_bStillRetrying;
-	emit_signal("steam_server_connected_failed", result, retrying);
+	emit_signal("steam_server_connect_failed", result, retrying);
 }
 
 // Response when we have recieved the authentication URL after a call to requestStoreAuthURL.
@@ -8914,9 +9001,10 @@ void Steam::leaderboard_scores_downloaded(LeaderboardScoresDownloaded_t *call_da
 			entry_dict["ugc_handle"] = uint64_t(entry->m_hUGC);
 			if (leaderboard_details_max > 0) {
 				PackedInt32Array array;
-				array.resize(leaderboard_details_max);
+				int detail_count = CLAMP(entry->m_cDetails, 0, leaderboard_details_max);
+				array.resize(detail_count);
 				int32_t *ptr = array.ptrw();
-				for (int j = 0; j < leaderboard_details_max; j++) {
+				for (int j = 0; j < detail_count; j++) {
 					ptr[j] = details_pointer[j];
 				}
 				entry_dict["details"] = array;
@@ -9156,6 +9244,7 @@ void Steam::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("copyToClipboard", "browser_handle"), &Steam::copyToClipboard, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("createBrowser", "user_agent", "user_css"), &Steam::createBrowser, DEFVAL(""), DEFVAL(""));
 	ClassDB::bind_method(D_METHOD("executeJavascript", "script", "browser_handle"), &Steam::executeJavascript, DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("fileLoadDialogResponse", "selected_files", "browser_handle"), &Steam::fileLoadDialogResponse, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("find", "search", "currently_in_find", "reverse", "browser_handle"), &Steam::find, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("getLinkAtPosition", "x", "y", "browser_handle"), &Steam::getLinkAtPosition, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("goBack", "browser_handle"), &Steam::goBack, DEFVAL(0));
@@ -9676,6 +9765,7 @@ void Steam::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("getDurationControl"), &Steam::getDurationControl);
 	ClassDB::bind_method(D_METHOD("getEncryptedAppTicket"), &Steam::getEncryptedAppTicket);
 	ClassDB::bind_method(D_METHOD("getGameBadgeLevel", "series", "foil"), &Steam::getGameBadgeLevel);
+	ClassDB::bind_method(D_METHOD("getMarketEligibility"), &Steam::getMarketEligibility);
 	ClassDB::bind_method(D_METHOD("getPlayerSteamLevel"), &Steam::getPlayerSteamLevel);
 	ClassDB::bind_method(D_METHOD("getSteamID"), &Steam::getSteamID);
 	ClassDB::bind_method(D_METHOD("getVoice", "buffer_size"), &Steam::getVoice, DEFVAL(1024));
@@ -9787,7 +9877,7 @@ void Steam::_bind_methods() {
 	///// SIGNALS / CALLBACKS
 
 	// APPS
-	ADD_SIGNAL(MethodInfo("file_details_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_size"), PropertyInfo(Variant::INT, "file_hash"), PropertyInfo(Variant::INT, "flags")));
+	ADD_SIGNAL(MethodInfo("file_details_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_size"), PropertyInfo(Variant::PACKED_BYTE_ARRAY, "file_hash"), PropertyInfo(Variant::INT, "flags")));
 	ADD_SIGNAL(MethodInfo("dlc_installed", PropertyInfo(Variant::INT, "app")));
 	ADD_SIGNAL(MethodInfo("new_launch_url_parameters"));
 	ADD_SIGNAL(MethodInfo("timed_trial_status", PropertyInfo(Variant::INT, "app_id"), PropertyInfo(Variant::BOOL, "is_offline"), PropertyInfo(Variant::INT, "seconds_allowed"), PropertyInfo(Variant::INT, "seconds_played")));
@@ -9800,8 +9890,8 @@ void Steam::_bind_methods() {
 	ADD_SIGNAL(MethodInfo("connected_chat_join", PropertyInfo(Variant::INT, "chat_id"), PropertyInfo(Variant::INT, "steam_id")));
 	ADD_SIGNAL(MethodInfo("connected_chat_leave", PropertyInfo(Variant::INT, "chat_id"), PropertyInfo(Variant::INT, "steam_id"), PropertyInfo(Variant::BOOL, "kicked"), PropertyInfo(Variant::BOOL, "dropped")));
 	ADD_SIGNAL(MethodInfo("connected_clan_chat_message", PropertyInfo(Variant::INT, "clan_chat_id"), PropertyInfo(Variant::INT, "message_index"), PropertyInfo(Variant::STRING, "message_text"), PropertyInfo(Variant::INT, "type"), PropertyInfo(Variant::INT, "chatter")));
-	ADD_SIGNAL(MethodInfo("connected_friend_chat_message", PropertyInfo(Variant::INT, "steam_id"), PropertyInfo(Variant::INT, "message_index"), PropertyInfo(Variant::INT, "message_text"), PropertyInfo(Variant::INT, "type")));
-	ADD_SIGNAL(MethodInfo("enumerate_following_list", PropertyInfo(Variant::STRING, "message"), PropertyInfo(Variant::PACKED_INT64_ARRAY, "following")));
+	ADD_SIGNAL(MethodInfo("connected_friend_chat_message", PropertyInfo(Variant::INT, "steam_id"), PropertyInfo(Variant::INT, "message_index"), PropertyInfo(Variant::STRING, "message_text"), PropertyInfo(Variant::INT, "type")));
+	ADD_SIGNAL(MethodInfo("enumerate_following_list", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::PACKED_INT64_ARRAY, "following"), PropertyInfo(Variant::INT, "returned_following"), PropertyInfo(Variant::INT, "total_following")));
 	ADD_SIGNAL(MethodInfo("equipped_profile_items", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "steam_id"), PropertyInfo(Variant::DICTIONARY, "profile_data")));
 	ADD_SIGNAL(MethodInfo("equipped_profile_items_changed", PropertyInfo(Variant::INT, "steam_id")));
 	ADD_SIGNAL(MethodInfo("friend_rich_presence_update", PropertyInfo(Variant::INT, "steam_id"), PropertyInfo(Variant::INT, "app_id")));
@@ -9826,6 +9916,7 @@ void Steam::_bind_methods() {
 	ADD_SIGNAL(MethodInfo("end_game_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "game_id")));
 
 	// HTML SURFACE
+	ADD_SIGNAL(MethodInfo("html_browser_restarted", PropertyInfo(Variant::INT, "browser_handle"), PropertyInfo(Variant::INT, "old_browser_handle")));
 	ADD_SIGNAL(MethodInfo("html_browser_ready", PropertyInfo(Variant::INT, "browser_handle")));
 	ADD_SIGNAL(MethodInfo("html_can_go_backandforward", PropertyInfo(Variant::INT, "browser_handle"), PropertyInfo(Variant::BOOL, "go_back"), PropertyInfo(Variant::BOOL, "go_forward")));
 	ADD_SIGNAL(MethodInfo("html_changed_title", PropertyInfo(Variant::INT, "browser_handle"), PropertyInfo(Variant::STRING, "title")));
@@ -9957,12 +10048,12 @@ void Steam::_bind_methods() {
 	// UGC
 	ADD_SIGNAL(MethodInfo("add_app_dependency_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::INT, "app_id")));
 	ADD_SIGNAL(MethodInfo("add_ugc_dependency_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::INT, "child_id")));
-	ADD_SIGNAL(MethodInfo("get_app_dependencies_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::INT, "app_dependencies"), PropertyInfo(Variant::INT, "total_app_dependencies"), PropertyInfo(Variant::PACKED_INT32_ARRAY, "app_ids")));
+	ADD_SIGNAL(MethodInfo("get_app_dependencies_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::PACKED_INT32_ARRAY, "app_ids"), PropertyInfo(Variant::INT, "app_dependencies"), PropertyInfo(Variant::INT, "total_app_dependencies")));
 	ADD_SIGNAL(MethodInfo("get_item_vote_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::BOOL, "vote_up"), PropertyInfo(Variant::BOOL, "vote_down"), PropertyInfo(Variant::BOOL, "vote_skipped")));
 	ADD_SIGNAL(MethodInfo("item_created", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::BOOL, "accept_tos")));
 	ADD_SIGNAL(MethodInfo("item_deleted", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id")));
 	ADD_SIGNAL(MethodInfo("item_downloaded", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::INT, "app_id")));
-	ADD_SIGNAL(MethodInfo("item_installed", PropertyInfo(Variant::INT, "app_id"), PropertyInfo(Variant::INT, "file_id")));
+	ADD_SIGNAL(MethodInfo("item_installed", PropertyInfo(Variant::INT, "app_id"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::INT, "legacy_content"), PropertyInfo(Variant::INT, "manifest_id")));
 	ADD_SIGNAL(MethodInfo("item_updated", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::BOOL, "need_to_accept_tos"), PropertyInfo(Variant::INT, "file_id")));
 	ADD_SIGNAL(MethodInfo("remove_app_dependency_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::INT, "app_id")));
 	ADD_SIGNAL(MethodInfo("remove_ugc_dependency_result", PropertyInfo(Variant::INT, "result"), PropertyInfo(Variant::INT, "file_id"), PropertyInfo(Variant::INT, "child_id")));
@@ -11092,6 +11183,17 @@ void Steam::_bind_methods() {
 	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_GENERIC_MISC6);
 	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_GENERIC_MISC7);
 	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_GENERIC_MISC8);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_A);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_B);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_X);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_Y);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_LEFT_BUMPER);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_RIGHT_BUMPER);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_PLUS);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_MINUS);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_CAPTURE);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_LEFT_TRIGGER_PULL);
+	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_LEFT_TRIGGER_CLICK);
 	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_RIGHT_TRIGGER_PULL);
 	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_RIGHT_TRIGGER_CLICK);
 	BIND_ENUM_CONSTANT(INPUT_ACTION_ORIGIN_SWITCH2_LEFT_STICK_MOVE);

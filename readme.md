@@ -1,106 +1,91 @@
-# GodotSteam for GDExtension | Community Edition
-An ecosystem of tools for [Godot Engine](https://godotengine.org) and [Valve's Steam](https://store.steampowered.com). For the Windows, Linux, and Mac platforms.
+# RedotSteam
+
+**Add Steam features to your Redot game: achievements, friends, lobbies, multiplayer, cloud saves, and more.**
+
+RedotSteam is a port of [GodotSteam](https://codeberg.org/godotsteam/godotsteam) 4.21 by GP Garcia and
+contributors. It works with Redot 26.2 and 26.3 on Windows, and keeps the original's class, method, and signal
+names.
+
+The current version is `4.21-redot26.2.1-alpha.1`. This is an early version, so try it in a test project first.
+
+## Features
+
+- **Steam features from GDScript:** achievements, stats, friends, lobbies, leaderboards, Workshop, Steam Input,
+  and the rest of the GodotSteam API.
+- **Multiplayer over Steam:** use `SteamMultiplayerPeer` with Redot's built-in multiplayer.
+- **Help in the editor:** every class is documented in Redot's built-in help.
+
+The [GodotSteam documentation](https://godotsteam.com/) covers how to use all of these. It's written for Godot,
+so follow the steps below for setup.
+
+## Install on Windows
+
+You need 64-bit Windows, the Steam app, and Steamworks SDK 1.65. The SDK is free from
+[Valve's partner site](https://partner.steamgames.com/doc/sdk), but you need a Steamworks account. It isn't
+included here because Valve has its own terms for it.
+
+1. Close Redot.
+2. Get the ZIP from the [Releases page](https://github.com/thomasmathis42/redot-steam/releases).
+3. Extract it into your project's folder, so you end up with `addons/godotsteam`.
+4. From the Steamworks SDK, copy `redistributable_bin/win64/steam_api64.dll` into `addons/godotsteam/win64`.
+5. Open the project, turn on **RedotSteam** under **Project > Project Settings > Plugins**, then restart the
+   editor.
+
+If Redot says it can't load the addon, check that `steam_api64.dll` is in the right folder.
+
+## Connect to Steam
+
+Open Steam and sign in, then add this script to a node in your first scene:
+
+```gdscript
+extends Node
 
 
-Additional Flavors
----
-Standard Module | Standard Plug-ins | Server Module | Server Plug-ins | Tools | Examples
---- | --- | --- | --- | --- | ---
-[Godot 2.x](https://codeberg.org/godotsteam/godotsteam/src/branch/godot2) | [GDNative](https://codeberg.org/godotsteam/godotsteam/src/branch/gdnative) | [Server 3.x](https://codeberg.org/godotsteam/godotsteam-server/src/branch/godot3) | [GDNative](https://codeberg.org/godotsteam/godotsteam-server/src/branch/gdnative) | [GodotSteamKit](https://godotsteam.com/projects/godotsteamkit) | [Skillet](https://codeberg.org/godotsteam/skillet)
-[Godot 3.x](https://codeberg.org/godotsteam/godotsteam/src/branch/godot3) | [GDExtension](https://codeberg.org/godotsteam/godotsteam/src/branch/gdextension) | [Server 4.x](https://codeberg.org/godotsteam/godotsteam-server/src/branch/godot4) | [GDExtension](https://codeberg.org/godotsteam/godotsteam-server/src/branch/gdextension) | --- | [Skillet UGC Editor](https://codeberg.org/godotsteam/skillet/src/branch/ugc_editor)
-[Godot 4.x](https://codeberg.org/godotsteam/godotsteam/src/branch/godot4) | --- | --- | --- | --- | ---
-[MultiplayerPeer](https://codeberg.org/godotsteam/multiplayerpeer)| --- | --- | --- | --- | ---
+func _ready() -> void:
+    var result: Dictionary = Steam.steamInitEx(480, true)
+    if result["status"] != Steam.STEAM_API_INIT_RESULT_OK:
+        push_error("Steam didn't start: %s" % result["verbal"])
+        return
 
+    print("Signed in as ", Steam.getPersonaName())
+```
 
-Documentation
----
-[Documentation is available here](https://godotsteam.com/).  You can also check out the Search Help section inside Godot Engine.  [To start, try checking out our tutorial on initializing Steam.](https://godotsteam.com/tutorials/initializing/)  There are additional tutorials, with more in the works.  You can also [check out additional Godot and Steam related videos, text, additional tools, plug-ins, etc. here.](https://godotsteam.com/resources/external/)
+`480` is Valve's test app, Spacewar, so Steam shows you as playing that. Replace it with your own App ID when you
+have one. The `true` tells RedotSteam to handle Steam's messages for you, so you don't need to call
+`Steam.run_callbacks()` yourself.
 
-Feel free to chat with us about GodotSteam or ask for assistance on the [Stoat server](https://stt.gg/9DxQ3Dcd) or [IRC on Libera Chat](irc://irc.libera.chat/#godotsteam).
+## Linux and other systems
 
+There's no ready-made download for Linux yet, but you can [build it yourself](docs/BUILDING.md) for 64-bit PCs or
+ARM. macOS and Android haven't been tested.
 
-Donate
----
-Pull-requests are the best way to help the project out but you can also donate through [Github Sponsors](https://github.com/sponsors/Gramps) or [LiberaPay](https://liberapay.com/godotsteam/donate)! [You can read more about donor perks here.](https://godotsteam.com/contribute/donations/)  [You can also view all our awesome donors here.](https://godotsteam.com/contribute/donors/)
+## What's tested
 
+On Windows, the automated tests start the addon in Redot 26.2 and 26.3, connect to Steam with the test app, and
+shut down again. Other tests check the multiplayer code without connecting to Steam, and compare the API with
+GodotSteam's.
 
-Current Build
----
-You can [download pre-compiled versions of this repo here](https://codeberg.org/godotsteam/godotsteam/releases).
+Not tested yet:
 
-**Version 4.21 Changes**
+- Multiplayer between two Steam accounts
+- Features that need your own Steam app, such as achievements and cloud saves
+- Exported games
+- Linux with Redot 26.3
 
-- Added: new enums for Apps, Inputs, UGC, Utils
-- Added: new functions for Apps, Matchmaking Servers, Utils
-- Added: new callbacks for Matchmaking Servers
-- Changed: `sendMessages()` now has `delete_failed_messages` parameter
-- Changed: updated for Steamworks SDK 1.65
-- Changed: ControllerPad enum changed to SteamControllerPad
-- Changed: updated in-editor docs
-- Changed: k_cchDeveloperMetadataMax now set to 10000 instead of 5000
-- Removed: `isSteamRunningOnSteamDeck()` as new functionality was introduced in SDK 1.65
-- Removed: GameIDType enum GAME_TYPE_P2P
+Redot 26.3 can report errors or crash as it closes after importing a project from the command line. This also
+happens without RedotSteam.
 
-[You can read more change-logs here](https://godotsteam.com/changelog/gdextension/).
+## Differences from GodotSteam
 
+The multiplayer code has extra limits to protect players from bad or oversized messages. See
+[docs/DIFFERENCES.md](docs/DIFFERENCES.md) for the full list and the settings that go with them.
 
-Compatibility
----
-While rare, sometimes Steamworks SDK updates will break compatilibity with older GodotSteam versions. Any compatability breaks are noted below.  Newer API files (dll, so, dylib) _should_ still work for older versions.
+## Credits and licenses
 
-Steamworks SDK Version | GodotSteam Version
----|---
-1.65 | 4.21 or newer
-1.63 to 1.64 | 4.17 to 4.20.1
-1.62 | 4.14 to 4.16.2
-1.61 | 4.12 to 4.13
-1.60 | 4.6 to 4.11
-1.59 | 4.6 to 4.8
-1.58a or older | 4.5.4 or older
+GodotSteam was created by GP Garcia, Chris Ridenour, and
+[contributors](https://godotsteam.com/contribute/contributors/). This port isn't affiliated with or endorsed by
+them, Valve, or Redot Engine.
 
-Versions of GodotSteam that have compatibility breaks introduced.
-
-GodotSteam Version | Broken Compatibility
----|---
-4.8 | Networking identity system removed, replaced with Steam IDs
-4.9 | sendMessages returns an Array
-4.11 | setLeaderboardDetailsMax removed
-4.13 | getItemDefinitionProperty return a dictionary, html_needs_paint key 'bgra' changed to 'rbga'
-4.14 | Removed first argument for stat request in steamInit and steamInitEx, steamInit returns intended bool value
-4.16 | Variety of small break points, refer to [4.16 changelog for details](https://godotsteam.com/changelog/godot4/#version-416)
-4.17 | Windows projects using Steam SDK 1.63 are meant to work with Proton 11 or Experimental on Linux / Steam Deck.
-4.19 | Lots of changes to Voice functions, refer to [4.19 changelog for details](https://godotsteam.com/changelog/godot4/#version-419)
-4.20 | Godot 4.7 changed callable_method_pointer.h to callable_mp.h which will break backwards compatibilty
-4.21 | ControllerPad enum changed to SteamControllerPad enum, SendMessages added new parameter
-
-
-Known Issues
----
-- GDExtension for 4.4 is **not** compatible with 4.3.x or lower. Please check the versions you are using.
-- Overlay will not work in the editor but will work in export projects when uploaded to Steam.  This seems to a limitation with Vulkan currently.
-
-
-Quick How-To
----
-For complete instructions on how to build the GDExtension version of GodotSteam, [please refer to our documentation's 'How-To GDExtension' section.](https://godotsteam.com/howto/gdextension/) It will have the most up-to-date information.
-
-Alternatively, you can just [download the pre-compiled versions in our Releases section](https://codeberg.org/godotsteam/godotsteam/releases) or [from the Godot Asset Library](https://godotengine.org/asset-library/asset/2445) and skip compiling it yourself!
-
-
-Usage
----
-Once the plug-in is added to your project, the Steam class should be available and ready to go. Enabling the plug-in in the ProjectSettings only affects the Steamworks dock and not the actual functionality.
-
-Do not use the GDExtension version of GodotSteam with any of the module versions whether it be our pre-compiled versions or ones you compile.  They are not compatible with each other.
-
-When exporting with the GDExtension version, please use the normal Godot Engine templates instead of our GodotSteam templates or you will have a lot of issues.
-
-
-No LLM Policy / No "AI" Policy
----
-No LLMs are allowed to be used for issues, patches, or pull-requests.  They will be closed or rejected and the submitter may be blocked from future submissions.
-
-
-License
----
-MIT license
+RedotSteam uses the [MIT license](license.md), the same as GodotSteam. The Steamworks SDK belongs to Valve. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details, [UPSTREAM_README.md](UPSTREAM_README.md) for
+GodotSteam's own README, and [UPSTREAM_LOCK.md](UPSTREAM_LOCK.md) for the exact versions used.
