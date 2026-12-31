@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2015-Current | GP Garcia, Chris Ridenour, and Contributors
+Copyright (c) 2015-Current | Thomas Mathis, GP Garcia, Chris Ridenour, and Contributors
 
 View all contributors at https://godotsteam.com/contribute/contributors/
 
